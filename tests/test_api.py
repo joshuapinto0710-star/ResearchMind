@@ -1,0 +1,260 @@
+"""API contract tests with fake pipeline services and no external calls."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pymupdf
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr, ValidationError
+
+from api.dependencies import get_pipeline_resources, get_research_workflow
+from api.main import create_app
+from app.services import PipelineResources
+from src.config import Settings, get_settings
+from src.generation import SourceReference
+from src.retrieval import RetrievalResult
+
+
+def _settings(**overrides: object) -> Settings:
+    return Settings(_env_file=None, api_key=SecretStr("test-key"), **overrides)
+
+
+def _pdf_bytes(text: str = "API test research text") -> bytes:
+    document = pymupdf.open()
+    page = document.new_page()
+    page.insert_text((72, 72), text)
+    data = document.tobytes()
+    document.close()
+    return data
+
+
+class FakeStore:
+    def __init__(self) -> None:
+        self.deleted = False
+        self.info_calls = 0
+
+    def collection_info(self):
+        self.info_calls += 1
+        return SimpleNamespace(
+            name="test_collection", count=12, embedding_dimension=384
+        )
+
+    def delete(self, *args, **kwargs):
+        self.deleted = True
+
+
+@pytest.fixture
+def configured_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    from api import routes
+
+    settings = _settings(
+        document_storage_directory=tmp_path / "documents",
+        chroma_persist_directory=tmp_path / "vectors",
+    )
+    store = FakeStore()
+    resources = PipelineResources(embedder=Mock(), vector_store=store)  # type: ignore[arg-type]
+    retriever_result = RetrievalResult(
+        chunk_id="chunk-1",
+        text="Relevant source passage.",
+        source_filename="paper.pdf",
+        source_path="data/paper.pdf",
+        page_number=3,
+        metadata={
+            "filename": "paper.pdf",
+            "source_path": "data/paper.pdf",
+            "page_number": 3,
+        },
+        similarity_score=0.91,
+        distance=0.09,
+    )
+    citation = SourceReference(
+        chunk_id="chunk-1",
+        filename="paper.pdf",
+        source_path="data/paper.pdf",
+        page_number=3,
+        similarity_score=0.91,
+    )
+    generation = SimpleNamespace(answer="Grounded answer.")
+    workflow = Mock()
+    workflow.run.return_value = {
+        "generated_response": generation,
+        "source_citations": (citation,),
+        "retrieved_documents": (retriever_result,),
+        "retrieval_attempt_count": 1,
+        "completion_status": "completed",
+        "error": None,
+    }
+    monkeypatch.setattr(
+        routes,
+        "process_pdf_upload",
+        lambda filename, content, **kwargs: SimpleNamespace(
+            filename="paper.pdf",
+            status="success",
+            message="Indexed 1 chunk.",
+            page_count=1,
+            chunk_count=1,
+        ),
+    )
+    application = create_app()
+    application.dependency_overrides[get_settings] = lambda: settings
+    application.dependency_overrides[get_pipeline_resources] = lambda: resources
+    application.dependency_overrides[get_research_workflow] = lambda: workflow
+    with TestClient(application) as client:
+        yield client, settings, resources, workflow
+
+
+def test_root_and_health_endpoints(configured_client) -> None:
+    client, _, _, _ = configured_client
+    info = client.get("/")
+    health = client.get("/health")
+    assert info.status_code == 200
+    assert info.json() == {"name": "ResearchMind", "version": "0.1.0"}
+    assert health.json()["status"] == "ok"
+    assert health.headers["x-request-id"] == health.json()["request_id"]
+
+
+def test_readiness_checks_config_and_vector_store(configured_client) -> None:
+    client, _, _, _ = configured_client
+    response = client.get("/ready")
+    assert response.status_code == 200
+    assert response.json()["ready"]
+    assert all(response.json()["checks"].values())
+
+
+def test_readiness_reports_missing_api_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    settings = Settings(
+        _env_file=None, api_key=None, document_storage_directory=tmp_path
+    )
+    resources = PipelineResources(embedder=Mock(), vector_store=FakeStore())  # type: ignore[arg-type]
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_pipeline_resources] = lambda: resources
+    with TestClient(app) as client:
+        response = client.get("/ready")
+    assert response.status_code == 503
+    assert response.json()["request_id"]
+    assert "api_key" not in response.text.lower()
+
+
+def test_pdf_upload_success_delegates_to_pipeline(configured_client) -> None:
+    client, _, resources, _ = configured_client
+    response = client.post(
+        "/documents/upload",
+        files={"file": ("paper.pdf", _pdf_bytes(), "application/pdf")},
+    )
+    assert response.status_code == 201
+    assert response.json()["chunk_count"] == 1
+    assert response.json()["request_id"]
+    assert resources.vector_store.deleted is False
+
+
+def test_invalid_pdf_is_rejected(
+    configured_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from api import routes
+    from app import services
+
+    client, _, _, _ = configured_client
+    monkeypatch.setattr(routes, "process_pdf_upload", services.process_pdf_upload)
+    response = client.post(
+        "/documents/upload",
+        files={"file": ("broken.pdf", b"not a PDF", "application/pdf")},
+    )
+    assert response.status_code == 422
+    assert response.json()["code"] == "invalid_pdf"
+
+
+def test_oversized_upload_is_rejected(configured_client) -> None:
+    client, settings, _, _ = configured_client
+    settings.upload_max_size_bytes = 10
+    response = client.post(
+        "/documents/upload",
+        files={"file": ("large.pdf", b"%PDF-" + b"x" * 20, "application/pdf")},
+    )
+    assert response.status_code == 413
+    assert response.json()["code"] == "upload_too_large"
+
+
+def test_upload_rejects_wrong_extension(configured_client) -> None:
+    client, _, _, _ = configured_client
+    response = client.post(
+        "/documents/upload",
+        files={"file": ("notes.txt", b"text", "text/plain")},
+    )
+    assert response.status_code == 415
+
+
+def test_query_returns_answer_and_source_passage(configured_client) -> None:
+    client, _, _, workflow = configured_client
+    response = client.post("/query", json={"question": "What was found?"})
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Grounded answer."
+    assert response.json()["sources"][0]["page_number"] == 3
+    assert response.json()["sources"][0]["text"] == "Relevant source passage."
+    workflow.run.assert_called_once_with("What was found?")
+
+
+def test_empty_query_is_rejected_without_echoing_input(configured_client) -> None:
+    client, _, _, workflow = configured_client
+    response = client.post("/query", json={"question": "   "})
+    assert response.status_code == 422
+    assert response.json()["request_id"]
+    assert "input" not in response.text.lower()
+    workflow.run.assert_not_called()
+
+
+def test_workflow_failure_is_sanitized(configured_client) -> None:
+    client, _, _, workflow = configured_client
+    workflow.run.side_effect = RuntimeError("internal secret details")
+    response = client.post("/query", json={"question": "Question"})
+    assert response.status_code == 500
+    assert response.json()["message"] == "An unexpected server error occurred."
+    assert "internal secret details" not in response.text
+
+
+def test_document_listing_uses_summary_only(configured_client) -> None:
+    client, _, resources, _ = configured_client
+    response = client.get("/documents")
+    assert response.json()["record_count"] == 12
+    assert resources.vector_store.info_calls == 1
+    assert resources.vector_store.deleted is False
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"API_PORT": 0},
+        {"UPLOAD_MAX_SIZE_BYTES": 0},
+        {"LOG_LEVEL": "VERBOSE"},
+        {"STREAMLIT_API_BASE_URL": "file:///tmp"},
+        {"ALLOWED_FILE_TYPES": "txt"},
+        {"ALLOWED_FILE_TYPES": "pdf,txt"},
+    ],
+)
+def test_configuration_validation(values: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **values)
+
+
+def test_api_entrypoint_uses_configured_bind_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from api import __main__ as entrypoint
+
+    monkeypatch.setattr(
+        entrypoint,
+        "get_settings",
+        lambda: SimpleNamespace(api_host="0.0.0.0", api_port=8123),
+    )
+    run_server = Mock()
+    monkeypatch.setattr(entrypoint.uvicorn, "run", run_server)
+
+    entrypoint.main()
+
+    run_server.assert_called_once_with("api.main:app", host="0.0.0.0", port=8123)

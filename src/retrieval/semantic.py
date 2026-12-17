@@ -1,0 +1,195 @@
+"""Semantic search over embeddings persisted in ChromaDB."""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from src.embeddings import EmbeddingError, SentenceTransformerEmbedder
+from src.vector_store import (
+    DEFAULT_COLLECTION_NAME,
+    DEFAULT_PERSIST_DIRECTORY,
+    ChromaVectorStore,
+    MetadataValue,
+    VectorSearchHit,
+    VectorStoreError,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_TOP_K = 5
+
+
+class RetrievalError(RuntimeError):
+    """Base exception for semantic retrieval failures."""
+
+
+class QueryEmbeddingError(RetrievalError):
+    """Raised when the query cannot be embedded."""
+
+
+class SemanticSearchError(RetrievalError):
+    """Raised when ChromaDB cannot complete a semantic query."""
+
+
+class _QueryEmbedder(Protocol):
+    def embed_text(self, text: str) -> Sequence[float]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievalResult:
+    """A retrieved chunk with its original metadata and cosine scores."""
+
+    chunk_id: str
+    text: str
+    source_filename: str | None
+    source_path: str | None
+    page_number: int | None
+    metadata: dict[str, MetadataValue]
+    similarity_score: float
+    distance: float
+
+
+def _validate_top_k(top_k: int) -> None:
+    if isinstance(top_k, bool) or not isinstance(top_k, int):
+        raise TypeError("top_k must be an integer")
+    if top_k <= 0:
+        raise ValueError("top_k must be greater than zero")
+
+
+def _validate_threshold(score_threshold: float | None) -> None:
+    if score_threshold is None:
+        return
+    if isinstance(score_threshold, bool) or not isinstance(
+        score_threshold, (int, float)
+    ):
+        raise TypeError("score_threshold must be a number or None")
+    if not math.isfinite(score_threshold):
+        raise ValueError("score_threshold must be finite")
+    if not -1.0 <= score_threshold <= 1.0:
+        raise ValueError("score_threshold must be between -1.0 and 1.0")
+
+
+def _text_metadata_value(metadata: Mapping[str, MetadataValue], key: str) -> str | None:
+    value = metadata.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _result_from_hit(hit: VectorSearchHit) -> RetrievalResult:
+    metadata = dict(hit.metadata)
+    page_number = metadata.get("page_number")
+    return RetrievalResult(
+        chunk_id=hit.chunk_id,
+        text=hit.text,
+        source_filename=(
+            _text_metadata_value(metadata, "filename")
+            or _text_metadata_value(metadata, "source_filename")
+        ),
+        source_path=_text_metadata_value(metadata, "source_path"),
+        page_number=(
+            page_number
+            if isinstance(page_number, int) and not isinstance(page_number, bool)
+            else None
+        ),
+        metadata=metadata,
+        similarity_score=1.0 - hit.distance,
+        distance=hit.distance,
+    )
+
+
+class SemanticRetriever:
+    """Embed natural-language queries and search a persistent Chroma collection.
+
+    The default embedder and collection match the document embedding and vector
+    storage defaults. Dependencies may be injected to keep tests deterministic.
+    """
+
+    def __init__(
+        self,
+        *,
+        embedder: _QueryEmbedder | None = None,
+        vector_store: ChromaVectorStore | None = None,
+        persist_directory: str | Path = DEFAULT_PERSIST_DIRECTORY,
+        collection_name: str = DEFAULT_COLLECTION_NAME,
+    ) -> None:
+        self.embedder = (
+            SentenceTransformerEmbedder() if embedder is None else embedder
+        )
+        self.vector_store = (
+            ChromaVectorStore(persist_directory, collection_name)
+            if vector_store is None
+            else vector_store
+        )
+
+    def query(
+        self,
+        query: str,
+        *,
+        top_k: int = DEFAULT_TOP_K,
+        score_threshold: float | None = None,
+    ) -> tuple[RetrievalResult, ...]:
+        """Return the highest scoring chunks for a non-empty natural-language query.
+
+        ``score_threshold`` is an inclusive cosine similarity threshold in the
+        range [-1, 1]. ChromaDB's cosine distance is converted using 1 - distance.
+        """
+
+        if not isinstance(query, str):
+            raise TypeError("query must be a string")
+        if not query.strip():
+            raise ValueError("query must not be empty or whitespace-only")
+        _validate_top_k(top_k)
+        _validate_threshold(score_threshold)
+
+        try:
+            if self.vector_store.count() == 0:
+                return ()
+        except VectorStoreError as exc:
+            logger.exception("Could not inspect vector collection before query")
+            raise SemanticSearchError(
+                f"Could not inspect vector collection: {exc}"
+            ) from exc
+        except Exception as exc:
+            logger.exception("Unexpected failure inspecting vector collection")
+            raise SemanticSearchError(
+                f"Could not inspect vector collection: {exc}"
+            ) from exc
+
+        try:
+            query_embedding = self.embedder.embed_text(query)
+        except EmbeddingError as exc:
+            logger.exception("Could not embed retrieval query")
+            raise QueryEmbeddingError(f"Could not embed query: {exc}") from exc
+        except Exception as exc:
+            logger.exception("Unexpected query embedding failure")
+            raise QueryEmbeddingError(f"Could not embed query: {exc}") from exc
+
+        try:
+            hits = self.vector_store.query_by_embedding(
+                query_embedding,
+                n_results=top_k,
+            )
+        except VectorStoreError as exc:
+            logger.exception("ChromaDB semantic search failed")
+            raise SemanticSearchError(f"Semantic search failed: {exc}") from exc
+        except Exception as exc:
+            logger.exception("Unexpected ChromaDB retrieval failure")
+            raise SemanticSearchError(f"Semantic search failed: {exc}") from exc
+
+        results = tuple(_result_from_hit(hit) for hit in hits)
+        if score_threshold is not None:
+            results = tuple(
+                result
+                for result in results
+                if result.similarity_score >= score_threshold
+            )
+        logger.info(
+            "Retrieved %d semantic matches for query (top_k=%d)",
+            len(results),
+            top_k,
+        )
+        return results
