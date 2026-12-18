@@ -266,8 +266,8 @@ print(report.to_dict())
 ## Screenshots
 
 These are genuine local application screenshots. The ingestion image shows the
-successful indexing of three pages and three chunks. The live Gemini request
-in this run timed out, so no successful answer or citation screenshot is
+successful indexing of three pages and three chunks. The final authorized
+Gemini request timed out, so no successful answer or citation screenshot is
 presented.
 
 ![ResearchMind dashboard and collection metrics](docs/screenshots/dashboard-live-20261218.jpg)

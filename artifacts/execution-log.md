@@ -46,3 +46,9 @@
 - Submitted the exact fixed-checklist question once through the Streamlit UI. It retrieved five sources after loading the locally cached `all-MiniLM-L6-v2` model and building a 6,719-character context.
 - The one request failed. Request ID: `fa11784513694a8da87ac66d9443b7a7`; API status 502; total API duration 92,915 ms. Sanitized diagnostics: `failure_code=llm_timeout`, `exception_class=TimeoutError`, `traceback_location=ssl.py:1105:read`. The UI showed the same request ID with a generic error. No answer or citations were returned. No retry or additional generation call was made; usage/cost details were unavailable.
 - GitHub CLI is not installed. `origin` points to `joshuapinto0710-star/ResearchMind`, and an unauthenticated HTTP GET returned 200 for that repository page, confirming public access. Before this publication update, local `main` and `origin/main` were both at `79e68d56eb03b9e171044bfd377a1cc64bda702a`. The intended source, test, documentation, log, and referenced screenshot files were staged after review; local PDFs, databases, evaluation reports, environment files, and the older root screenshot set were excluded.
+
+## GitHub publication verification
+
+- Committed the reviewed project as `5782318` (`Finalize ResearchMind RAG application`) and pushed `main` to the existing `origin` remote. The no-change push dry-run succeeded first, and the actual push fast-forwarded the dedicated ResearchMind repository.
+- Verified the public repository page is marked Public and renders the updated README, project files, and referenced screenshot images. The README loads the dashboard, ingestion, and API documentation images.
+- The six older screenshots in the root `screenshots/` folder remain preserved locally and excluded from this publication; the README references the curated `docs/screenshots/` images.
