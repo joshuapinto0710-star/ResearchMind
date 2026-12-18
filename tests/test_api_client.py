@@ -74,3 +74,60 @@ def test_http_client_surfaces_safe_backend_error() -> None:
         client.documents()
     assert error.value.status_code == 422
     client.close()
+
+
+def test_http_client_preserves_request_id_without_exposing_diagnostics() -> None:
+    request_id = "a" * 32
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            502,
+            json={
+                "code": "research_failed",
+                "message": "private exception details",
+                "request_id": request_id,
+                "exception_class": "ProviderError",
+                "traceback_location": "llm.py:293:generate",
+                "debug": "API_KEY_SENTINEL",
+            },
+        )
+    )
+    client = ResearchMindAPIClient("http://testserver")
+    client._client.close()
+    client._client = httpx.Client(base_url="http://testserver", transport=transport)
+
+    with pytest.raises(APIClientError) as error:
+        client.query("Question")
+
+    assert error.value.status_code == 502
+    assert error.value.request_id == request_id
+    assert str(error.value) == (
+        "The research workflow could not complete this question. "
+        f"(Request ID: {request_id})"
+    )
+    for sensitive_value in (
+        "private exception details",
+        "ProviderError",
+        "llm.py:293:generate",
+        "API_KEY_SENTINEL",
+    ):
+        assert sensitive_value not in str(error.value)
+    client.close()
+
+
+def test_http_client_ignores_malformed_request_id() -> None:
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            500,
+            json={"message": "The backend failed.", "request_id": "not-a-request-id"},
+        )
+    )
+    client = ResearchMindAPIClient("http://testserver")
+    client._client.close()
+    client._client = httpx.Client(base_url="http://testserver", transport=transport)
+
+    with pytest.raises(APIClientError) as error:
+        client.documents()
+
+    assert error.value.request_id is None
+    assert str(error.value) == "The backend failed."
+    client.close()

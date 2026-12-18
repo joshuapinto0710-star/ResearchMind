@@ -3,6 +3,7 @@
 from .config import GenerationSettings
 from .context import BuiltContext, ContextBuilder, ContextConstructionError
 from .llm import (
+    GeminiAnswerClient,
     GroundedAnswerPayload,
     LLMAPIError,
     LLMConfigurationError,
@@ -11,6 +12,7 @@ from .llm import (
     MalformedLLMResponseError,
     MissingAPIKeyError,
     OpenAIAnswerClient,
+    create_answer_client,
 )
 from .rag import (
     GenerationError,
@@ -26,6 +28,7 @@ __all__ = [
     "BuiltContext",
     "ContextBuilder",
     "ContextConstructionError",
+    "GeminiAnswerClient",
     "GenerationError",
     "GenerationResponse",
     "GenerationRetrievalError",
@@ -42,4 +45,5 @@ __all__ = [
     "RAGGenerator",
     "RetrievalMetadata",
     "SourceReference",
+    "create_answer_client",
 ]

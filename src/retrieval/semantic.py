@@ -116,9 +116,7 @@ class SemanticRetriever:
         persist_directory: str | Path = DEFAULT_PERSIST_DIRECTORY,
         collection_name: str = DEFAULT_COLLECTION_NAME,
     ) -> None:
-        self.embedder = (
-            SentenceTransformerEmbedder() if embedder is None else embedder
-        )
+        self.embedder = SentenceTransformerEmbedder() if embedder is None else embedder
         self.vector_store = (
             ChromaVectorStore(persist_directory, collection_name)
             if vector_store is None

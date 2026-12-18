@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Sequence
-from typing import Literal, Protocol, TypedDict
+from typing import Literal, NotRequired, Protocol, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -40,6 +41,8 @@ class WorkflowErrorInfo(TypedDict):
 
     code: str
     message: str
+    exception_class: NotRequired[str]
+    traceback_location: NotRequired[str]
 
 
 class RetrievalEvaluation(TypedDict):
@@ -107,6 +110,69 @@ class AgentWorkflowResponse(TypedDict):
     completed: bool
 
 
+def _exception_diagnostics(exc: Exception) -> tuple[str, str | None]:
+    """Return only a safe exception class and application traceback location."""
+
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        chain.append(current)
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+
+    root = chain[-1]
+    exception_class = type(root).__name__
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", exception_class):
+        exception_class = "Exception"
+
+    def is_project_frame(filename: str) -> bool:
+        components = filename.replace("\\", "/").lower().split("/")
+        return any(component in {"api", "app", "src"} for component in components)
+
+    # Use only the root cause traceback; later exceptions in the chain may add
+    # wrapper frames that point only to the workflow's catch boundary.
+    frames: list[tuple[str, int, str]] = []
+    for chained_exception in reversed(chain):
+        traceback = chained_exception.__traceback__
+        while traceback is not None:
+            code = traceback.tb_frame.f_code
+            frames.append((code.co_filename, traceback.tb_lineno, code.co_name))
+            traceback = traceback.tb_next
+        if frames:
+            break
+
+    frame = next((item for item in reversed(frames) if is_project_frame(item[0])), None)
+    if frame is None and frames:
+        frame = frames[-1]
+    if frame is None:
+        return exception_class, None
+
+    filename, line_number, function = frame
+    safe_filename = filename.replace("\\", "/").rsplit("/", maxsplit=1)[-1]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", safe_filename):
+        safe_filename = "unknown.py"
+    if not re.fullmatch(r"[A-Za-z0-9_<>.-]{1,128}", function):
+        function = "unknown"
+    return exception_class, f"{safe_filename}:{line_number}:{function}"
+
+
+def _workflow_error(
+    code: str,
+    message: str,
+    exc: Exception | None = None,
+) -> WorkflowErrorInfo:
+    """Build a client-safe workflow error with optional safe diagnostics."""
+
+    error: WorkflowErrorInfo = {"code": code, "message": message}
+    if exc is not None:
+        exception_class, traceback_location = _exception_diagnostics(exc)
+        error["exception_class"] = exception_class
+        if traceback_location is not None:
+            error["traceback_location"] = traceback_location
+    return error
+
+
 def evaluate_retrieval(
     results: Sequence[RetrievalResult],
     *,
@@ -114,9 +180,7 @@ def evaluate_retrieval(
 ) -> RetrievalEvaluation:
     """Assess retrieval strength by score threshold, not factual relevance."""
 
-    if isinstance(min_similarity, bool) or not isinstance(
-        min_similarity, (int, float)
-    ):
+    if isinstance(min_similarity, bool) or not isinstance(min_similarity, (int, float)):
         raise TypeError("min_similarity must be a number")
     if not math.isfinite(min_similarity) or not -1.0 <= min_similarity <= 1.0:
         raise ValueError("min_similarity must be finite and between -1 and 1")
@@ -185,14 +249,15 @@ class ResearchWorkflow:
         if isinstance(self.max_retries, bool) or not isinstance(self.max_retries, int):
             raise TypeError("max_retries must be an integer")
         if not 0 <= self.max_retries <= MAX_ALLOWED_RETRIES:
-            raise ValueError(
-                f"max_retries must be between 0 and {MAX_ALLOWED_RETRIES}"
-            )
+            raise ValueError(f"max_retries must be between 0 and {MAX_ALLOWED_RETRIES}")
         if isinstance(self.min_similarity, bool) or not isinstance(
             self.min_similarity, (int, float)
         ):
             raise TypeError("min_similarity must be a number")
-        if not math.isfinite(self.min_similarity) or not -1.0 <= self.min_similarity <= 1.0:
+        if (
+            not math.isfinite(self.min_similarity)
+            or not -1.0 <= self.min_similarity <= 1.0
+        ):
             raise ValueError("min_similarity must be finite and between -1 and 1")
 
     def _build_graph(self):
@@ -308,10 +373,9 @@ class ResearchWorkflow:
                 "retrieved_documents": (),
                 "retrieval_scores": (),
                 "retrieval_attempt_count": attempts + 1,
-                "error": {
-                    "code": "retrieval_failure",
-                    "message": "Semantic retrieval failed.",
-                },
+                "error": _workflow_error(
+                    "retrieval_failure", "Semantic retrieval failed.", exc
+                ),
                 "completion_status": "failed",
             }
         return {
@@ -332,10 +396,11 @@ class ResearchWorkflow:
         except Exception as exc:  # noqa: BLE001 - node boundary returns safe state.
             logger.error("Retrieval evaluation failed (%s)", type(exc).__name__)
             return {
-                "error": {
-                    "code": "retrieval_evaluation_failure",
-                    "message": "Retrieved context could not be evaluated.",
-                },
+                "error": _workflow_error(
+                    "retrieval_evaluation_failure",
+                    "Retrieved context could not be evaluated.",
+                    exc,
+                ),
                 "completion_status": "failed",
             }
         return {
@@ -382,28 +447,27 @@ class ResearchWorkflow:
         except LLMTimeoutError as exc:
             logger.error("Answer generation timed out (%s)", type(exc).__name__)
             return {
-                "error": {
-                    "code": "llm_timeout",
-                    "message": "Answer generation timed out.",
-                },
+                "error": _workflow_error(
+                    "llm_timeout", "Answer generation timed out.", exc
+                ),
                 "completion_status": "failed",
             }
         except LLMError as exc:
             logger.error("Answer generation failed (%s)", type(exc).__name__)
             return {
-                "error": {
-                    "code": "llm_failure",
-                    "message": "Answer generation failed.",
-                },
+                "error": _workflow_error(
+                    "llm_failure", "Answer generation failed.", exc
+                ),
                 "completion_status": "failed",
             }
         except Exception as exc:  # noqa: BLE001 - node boundary returns safe state.
-            logger.error("Unexpected answer generation failure (%s)", type(exc).__name__)
+            logger.error(
+                "Unexpected answer generation failure (%s)", type(exc).__name__
+            )
             return {
-                "error": {
-                    "code": "generation_failure",
-                    "message": "Answer generation failed.",
-                },
+                "error": _workflow_error(
+                    "generation_failure", "Answer generation failed.", exc
+                ),
                 "completion_status": "failed",
             }
         return {
@@ -464,9 +528,7 @@ class ResearchWorkflow:
         return {
             "source_citations": response.sources,
             "completion_status": (
-                "insufficient_context"
-                if response.insufficient_context
-                else "completed"
+                "insufficient_context" if response.insufficient_context else "completed"
             ),
             "completed": True,
             "error": None,
@@ -495,10 +557,11 @@ class ResearchWorkflow:
                 "Insufficient-context response failed (%s)", type(exc).__name__
             )
             return {
-                "error": {
-                    "code": "generation_failure",
-                    "message": "Could not form an insufficient-context response.",
-                },
+                "error": _workflow_error(
+                    "generation_failure",
+                    "Could not form an insufficient-context response.",
+                    exc,
+                ),
                 "completion_status": "failed",
                 "completed": True,
             }
@@ -530,7 +593,11 @@ class ResearchWorkflow:
             return "error"
         evaluation = state.get("retrieval_evaluation")
         attempts = state.get("retrieval_attempt_count", 0)
-        if evaluation is None or isinstance(attempts, bool) or not isinstance(attempts, int):
+        if (
+            evaluation is None
+            or isinstance(attempts, bool)
+            or not isinstance(attempts, int)
+        ):
             return "error"
         if evaluation["sufficient"]:
             return "answer"
@@ -566,10 +633,11 @@ class ResearchWorkflow:
             logger.error("Agent workflow failed unexpectedly (%s)", type(exc).__name__)
             state = {
                 **initial_state,
-                "error": {
-                    "code": "workflow_failure",
-                    "message": "The research workflow could not be completed.",
-                },
+                "error": _workflow_error(
+                    "workflow_failure",
+                    "The research workflow could not be completed.",
+                    exc,
+                ),
                 "completion_status": "failed",
                 "completed": True,
             }

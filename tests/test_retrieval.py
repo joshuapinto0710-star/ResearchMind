@@ -101,9 +101,9 @@ def test_reports_cosine_similarity_and_distance(tmp_path: Path) -> None:
     store = ChromaVectorStore(tmp_path / "vectors", "scores")
     store.add_record(_record("aligned", (1.0, 0.0)))
 
-    result = SemanticRetriever(
-        embedder=_StubEmbedder(), vector_store=store
-    ).query("aligned")[0]
+    result = SemanticRetriever(embedder=_StubEmbedder(), vector_store=store).query(
+        "aligned"
+    )[0]
 
     assert result.distance == pytest.approx(0.0, abs=1e-6)
     assert result.similarity_score == pytest.approx(1.0, abs=1e-6)
@@ -112,9 +112,9 @@ def test_reports_cosine_similarity_and_distance(tmp_path: Path) -> None:
 def test_filters_matches_by_inclusive_score_threshold(tmp_path: Path) -> None:
     store = _populated_store(tmp_path / "vectors", "threshold")
 
-    results = SemanticRetriever(
-        embedder=_StubEmbedder(), vector_store=store
-    ).query("research", top_k=3, score_threshold=0.8)
+    results = SemanticRetriever(embedder=_StubEmbedder(), vector_store=store).query(
+        "research", top_k=3, score_threshold=0.8
+    )
 
     assert [result.chunk_id for result in results] == ["best", "middle"]
 
@@ -154,9 +154,9 @@ def test_missing_metadata_returns_none_source_fields(tmp_path: Path) -> None:
     store = ChromaVectorStore(tmp_path / "vectors", "no_metadata")
     store.add_record(_record("bare", (1.0, 0.0), metadata={}))
 
-    result = SemanticRetriever(
-        embedder=_StubEmbedder(), vector_store=store
-    ).query("query")[0]
+    result = SemanticRetriever(embedder=_StubEmbedder(), vector_store=store).query(
+        "query"
+    )[0]
 
     assert result.metadata == {}
     assert result.source_filename is None

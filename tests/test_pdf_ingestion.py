@@ -35,9 +35,7 @@ def _write_zero_page_pdf(path: Path) -> Path:
 
     xref_offset = sum(map(len, parts))
     parts.append(b"xref\n0 3\n0000000000 65535 f \n")
-    parts.extend(
-        f"{offset:010} 00000 n \n".encode() for offset in offsets[1:]
-    )
+    parts.extend(f"{offset:010} 00000 n \n".encode() for offset in offsets[1:])
     parts.extend(
         (
             b"trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n",

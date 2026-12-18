@@ -52,6 +52,26 @@ def test_creates_collection_in_persistent_database(tmp_path: Path) -> None:
     assert store.list_collections() == ("researchmind_vectors",)
 
 
+def test_relative_path_is_project_anchored_and_directory_is_created(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from src import paths
+
+    project_root = tmp_path / "project"
+    elsewhere = tmp_path / "elsewhere"
+    monkeypatch.setattr(paths, "PROJECT_ROOT", project_root)
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    store = ChromaVectorStore("data/vectors")
+
+    expected_path = (project_root / "data/vectors").resolve()
+    assert store.persist_directory == expected_path
+    assert expected_path.is_dir()
+    assert store.collection_info().name == "researchmind_vectors"
+    assert store.collection_info().metadata["hnsw:space"] == "cosine"
+
+
 def test_inserts_and_retrieves_single_record_with_metadata(tmp_path: Path) -> None:
     store = ChromaVectorStore(tmp_path / "vectors")
     record = _record()

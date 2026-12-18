@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from types import FunctionType
 
 import pytest
 from pydantic import SecretStr
 
 from src.agents import ResearchWorkflow, evaluate_retrieval
+from src.agents.workflow import _exception_diagnostics
 from src.generation import (
     GenerationResponse,
     GenerationSettings,
@@ -362,7 +364,40 @@ def test_retrieval_failures_return_structured_error() -> None:
     assert result["completion_status"] == "failed"
     assert result["error"]["code"] == "retrieval_failure"
     assert "secret" not in result["error"]["message"]
+    assert result["error"]["exception_class"] == "RuntimeError"
+    assert "workflow.py:" in result["error"]["traceback_location"]
+    assert "internal path or secret" not in str(result["error"])
     assert result["retrieval_attempt_count"] == 1
+
+
+def test_chained_exception_diagnostic_points_to_root_cause() -> None:
+    def root_cause() -> None:
+        raise ValueError("private provider detail")
+
+    def wrapper(origin) -> None:
+        try:
+            origin()
+        except Exception as exc:
+            raise RuntimeError("private wrapper detail") from exc
+
+    origin = FunctionType(
+        root_cause.__code__.replace(co_filename="src/generation/provider.py"),
+        globals(),
+    )
+    wrapped = FunctionType(
+        wrapper.__code__.replace(co_filename="src/agents/workflow.py"),
+        globals(),
+    )
+
+    with pytest.raises(RuntimeError) as caught:
+        wrapped(origin)
+
+    exception_class, location = _exception_diagnostics(caught.value)
+
+    assert exception_class == "ValueError"
+    assert (
+        location == f"provider.py:{root_cause.__code__.co_firstlineno + 1}:root_cause"
+    )
 
 
 @pytest.mark.parametrize(

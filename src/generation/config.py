@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, Literal
+
 from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,27 +18,38 @@ class GenerationSettings(BaseSettings):
         populate_by_name=True,
     )
 
+    provider: Literal["gemini", "openai"] = Field(
+        default="gemini", validation_alias="LLM_PROVIDER"
+    )
     api_key: SecretStr | None = Field(
         default=None,
         validation_alias=AliasChoices("OPENAI_API_KEY", "RESEARCHMIND_OPENAI_API_KEY"),
     )
     model: str = Field(default="gpt-4o-mini", validation_alias="OPENAI_MODEL")
     base_url: str | None = Field(default=None, validation_alias="OPENAI_BASE_URL")
+    gemini_api_key: SecretStr | None = Field(
+        default=None, validation_alias="GEMINI_API_KEY"
+    )
+    gemini_model: str = Field(
+        default="gemini-3.8-flash", validation_alias="GEMINI_MODEL"
+    )
     temperature: float = Field(
         default=0.0,
         ge=0.0,
         le=2.0,
-        validation_alias="OPENAI_TEMPERATURE",
+        validation_alias=AliasChoices("LLM_TEMPERATURE", "OPENAI_TEMPERATURE"),
     )
     max_output_tokens: int = Field(
         default=1000,
         gt=0,
-        validation_alias="OPENAI_MAX_OUTPUT_TOKENS",
+        validation_alias=AliasChoices(
+            "LLM_MAX_OUTPUT_TOKENS", "OPENAI_MAX_OUTPUT_TOKENS"
+        ),
     )
     timeout_seconds: float = Field(
         default=30.0,
         gt=0.0,
-        validation_alias="OPENAI_TIMEOUT_SECONDS",
+        validation_alias=AliasChoices("LLM_TIMEOUT_SECONDS", "OPENAI_TIMEOUT_SECONDS"),
     )
     context_char_budget: int = Field(
         default=16000,
@@ -51,13 +64,20 @@ class GenerationSettings(BaseSettings):
         validation_alias="RAG_SCORE_THRESHOLD",
     )
 
-    @field_validator("model")
+    @field_validator("model", "gemini_model")
     @classmethod
     def validate_model(cls, value: str) -> str:
         normalized = value.strip()
         if not normalized:
             raise ValueError("model must not be empty")
         return normalized
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def normalize_provider(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        return value.strip().lower()
 
     @field_validator("base_url")
     @classmethod
@@ -66,3 +86,23 @@ class GenerationSettings(BaseSettings):
             return None
         normalized = value.strip()
         return normalized or None
+
+    @property
+    def active_api_key(self) -> SecretStr | None:
+        """Return the credential selected by the configured LLM provider."""
+
+        return self.gemini_api_key if self.provider == "gemini" else self.api_key
+
+    @property
+    def active_model(self) -> str:
+        """Return the model selected by the configured LLM provider."""
+
+        return self.gemini_model if self.provider == "gemini" else self.model
+
+    @property
+    def credentials_configured(self) -> bool:
+        """Whether the active provider has a non-empty API key configured."""
+
+        key = self.active_api_key
+        value = key.get_secret_value().strip() if key else ""
+        return bool(value and not value.casefold().startswith("replace-with-"))

@@ -149,9 +149,12 @@ class BenchmarkRunner:
         if isinstance(embedding_model, str) and embedding_model:
             inferred_models["embedding_model"] = embedding_model
         settings = getattr(workflow, "settings", None)
-        answer_model = getattr(settings, "model", None)
+        answer_model = getattr(settings, "active_model", None)
+        answer_provider = getattr(settings, "provider", None)
         if isinstance(answer_model, str) and answer_model:
             inferred_models["answer_model"] = answer_model
+        if isinstance(answer_provider, str) and answer_provider:
+            inferred_models["answer_provider"] = answer_provider
         self.model_configuration = {
             **inferred_models,
             **dict(model_configuration or {}),

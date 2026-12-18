@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -12,6 +14,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 
 from api.dependencies import get_pipeline_resources, get_research_workflow
+from api.logging_config import JsonLogFormatter
 from api.main import create_app
 from app.services import PipelineResources
 from src.config import Settings, get_settings
@@ -20,7 +23,12 @@ from src.retrieval import RetrievalResult
 
 
 def _settings(**overrides: object) -> Settings:
-    return Settings(_env_file=None, api_key=SecretStr("test-key"), **overrides)
+    return Settings(
+        _env_file=None,
+        provider="openai",
+        api_key=SecretStr("test-key"),
+        **overrides,
+    )
 
 
 def _pdf_bytes(text: str = "API test research text") -> bytes:
@@ -142,6 +150,25 @@ def test_readiness_reports_missing_api_key(
     assert "api_key" not in response.text.lower()
 
 
+def test_readiness_accepts_gemini_api_key(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        provider="gemini",
+        gemini_api_key=SecretStr("test-gemini-key"),
+        document_storage_directory=tmp_path,
+    )
+    resources = PipelineResources(embedder=Mock(), vector_store=FakeStore())  # type: ignore[arg-type]
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_pipeline_resources] = lambda: resources
+
+    with TestClient(app) as client:
+        response = client.get("/ready")
+
+    assert response.status_code == 200
+    assert response.json()["checks"]["llm_credentials_configured"]
+
+
 def test_pdf_upload_success_delegates_to_pipeline(configured_client) -> None:
     client, _, resources, _ = configured_client
     response = client.post(
@@ -218,6 +245,65 @@ def test_workflow_failure_is_sanitized(configured_client) -> None:
     assert "internal secret details" not in response.text
 
 
+def test_workflow_failure_logs_correlated_safe_diagnostics(
+    configured_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from api import routes
+
+    client, _, _, workflow = configured_client
+    workflow.run.return_value = {
+        "completion_status": "failed",
+        "error": {
+            "code": "llm_failure",
+            "message": "private provider response and prompt",
+            "exception_class": "ProviderError",
+            "traceback_location": "llm.py:293:generate",
+        },
+    }
+    log_entries: list[dict[str, object]] = []
+    formatter = JsonLogFormatter()
+
+    def capture_log(message: str, *args: object, **kwargs: object) -> None:
+        record = logging.LogRecord(
+            name="api.routes",
+            level=logging.ERROR,
+            pathname="routes.py",
+            lineno=1,
+            msg=message,
+            args=args,
+            exc_info=None,
+        )
+        record.__dict__.update(kwargs.get("extra", {}))
+        log_entries.append(json.loads(formatter.format(record)))
+
+    monkeypatch.setattr(routes.logger, "error", capture_log)
+
+    response = client.post("/query", json={"question": "Question"})
+
+    assert response.status_code == 502
+    assert response.json()["message"] == (
+        "The research workflow could not complete this question."
+    )
+    request_id = response.json()["request_id"]
+    assert response.headers["x-request-id"] == request_id
+    assert "llm_failure" not in response.text
+    assert "ProviderError" not in response.text
+    assert "private provider response" not in response.text
+    assert log_entries == [
+        {
+            "timestamp": log_entries[0]["timestamp"],
+            "level": "ERROR",
+            "logger": "api.routes",
+            "message": "Research workflow failed",
+            "request_id": request_id,
+            "failure_code": "llm_failure",
+            "exception_class": "ProviderError",
+            "traceback_location": "llm.py:293:generate",
+        }
+    ]
+    assert "private provider response" not in json.dumps(log_entries)
+
+
 def test_document_listing_uses_summary_only(configured_client) -> None:
     client, _, resources, _ = configured_client
     response = client.get("/documents")
@@ -240,6 +326,20 @@ def test_document_listing_uses_summary_only(configured_client) -> None:
 def test_configuration_validation(values: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **values)
+
+
+def test_relative_chroma_setting_is_anchored_to_project_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from src import paths
+
+    monkeypatch.setattr(paths, "PROJECT_ROOT", tmp_path / "project")
+    monkeypatch.chdir(tmp_path)
+
+    settings = Settings(_env_file=None, chroma_persist_directory="data/vectors")
+
+    assert settings.chroma_persist_directory == (tmp_path / "project/data/vectors")
+    assert settings.chroma_persist_directory.is_absolute()
 
 
 def test_api_entrypoint_uses_configured_bind_address(

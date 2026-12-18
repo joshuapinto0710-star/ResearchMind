@@ -2,17 +2,33 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import httpx
+
+_REQUEST_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
+_GENERIC_RESEARCH_FAILURE = "The research workflow could not complete this question."
 
 
 class APIClientError(RuntimeError):
     """Safe, user-displayable backend connectivity or response error."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        request_id: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.request_id = request_id
+
+    def __str__(self) -> str:
+        if self.request_id is None:
+            return super().__str__()
+        return f"{super().__str__()} (Request ID: {self.request_id})"
 
 
 class ResearchMindAPIClient:
@@ -37,17 +53,36 @@ class ResearchMindAPIClient:
             ) from exc
         if response.is_error:
             message = "The backend could not complete the request."
+            request_id: str | None = None
             try:
                 payload = response.json()
                 if isinstance(payload, dict):
-                    message = (
-                        payload.get("message")
-                        or payload.get("detail", {}).get("message")
-                        or message
-                    )
+                    detail = payload.get("detail")
+                    if payload.get("code") == "research_failed":
+                        message = _GENERIC_RESEARCH_FAILURE
+                    else:
+                        response_message = payload.get("message")
+                        if not isinstance(response_message, str) and isinstance(
+                            detail, dict
+                        ):
+                            response_message = detail.get("message")
+                        if isinstance(response_message, str) and response_message:
+                            message = response_message
+
+                    candidate_id = payload.get("request_id")
+                    if candidate_id is None and isinstance(detail, dict):
+                        candidate_id = detail.get("request_id")
+                    if isinstance(candidate_id, str) and _REQUEST_ID_PATTERN.fullmatch(
+                        candidate_id
+                    ):
+                        request_id = candidate_id
             except (ValueError, AttributeError):
                 pass
-            raise APIClientError(str(message), status_code=response.status_code)
+            raise APIClientError(
+                message,
+                status_code=response.status_code,
+                request_id=request_id,
+            )
         try:
             payload = response.json()
         except ValueError as exc:

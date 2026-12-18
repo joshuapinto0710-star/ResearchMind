@@ -22,7 +22,7 @@ page numbers.
 - Generate normalized Sentence Transformer embeddings on CPU.
 - Store vectors, source text, and metadata in persistent local ChromaDB.
 - Retrieve by semantic similarity and run bounded LangGraph research flow.
-- Generate structured, source-grounded answers through the OpenAI API.
+- Generate structured, source-grounded answers through Gemini or OpenAI.
 - Validate answer citations against retrieved chunk IDs and metadata.
 - Evaluate retrieval, answers, citations, and latency against human-reviewed
   JSON/JSONL datasets; export JSON and CSV reports.
@@ -63,7 +63,7 @@ run the AI pipeline directly.
 - Sentence Transformers (`sentence-transformers/all-MiniLM-L6-v2`) on CPU
 - ChromaDB persistent local storage
 - FastAPI, Pydantic Settings, and HTTPX
-- OpenAI structured Responses API and LangGraph
+- Google Gen AI SDK (Gemini Interactions API), OpenAI Responses API, and LangGraph
 - Streamlit
 - pytest and Ruff
 
@@ -101,9 +101,11 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 notepad .env
 ```
 
-Set a valid `OPENAI_API_KEY` in `.env` before using generated answers. Keep
-`.env` local; it is excluded from Git and Docker build contexts. Do not put
-credentials in source files or image build arguments.
+The default provider is Gemini. In `.env`, set `LLM_PROVIDER=gemini` and replace
+the `GEMINI_API_KEY` placeholder with your key from Google AI Studio. Keep the
+key in `.env` only; it is excluded from Git and Docker build contexts. Do not
+put credentials in source files or image build arguments. To use the retained
+OpenAI integration, set `LLM_PROVIDER=openai` and configure `OPENAI_API_KEY`.
 
 The embedding model is loaded lazily. If its weights are not already cached,
 the first indexing/query operation that needs embeddings downloads the model.
@@ -116,9 +118,14 @@ is the reference list. Important settings include:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `OPENAI_API_KEY` | unset | LLM credential, used by the backend only |
-| `OPENAI_MODEL` | `gpt-4o-mini` | Answer generation model |
-| `OPENAI_TIMEOUT_SECONDS` | `30` | LLM request timeout |
+| `LLM_PROVIDER` | `gemini` | Answer provider: `gemini` or `openai` |
+| `GEMINI_API_KEY` | unset | Gemini credential, used by the backend only |
+| `GEMINI_MODEL` | `gemini-3.8-flash` | Gemini answer generation model |
+| `OPENAI_API_KEY` | unset | Optional OpenAI credential |
+| `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI answer generation model |
+| `LLM_TEMPERATURE` | `0.0` | Generation temperature for either provider |
+| `LLM_MAX_OUTPUT_TOKENS` | `1000` | Maximum answer output tokens |
+| `LLM_TIMEOUT_SECONDS` | `30` | Request timeout for the selected provider |
 | `API_HOST` / `API_PORT` | `127.0.0.1` / `8000` | API bind address |
 | `STREAMLIT_API_BASE_URL` | `http://127.0.0.1:8000` | Frontend API URL |
 | `STREAMLIT_REQUEST_TIMEOUT_SECONDS` | `300` | Frontend HTTPX timeout |
@@ -145,13 +152,13 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 Start Streamlit in a second terminal:
 
 ```powershell
-.\.venv\Scripts\streamlit.exe run app\streamlit_app.py
+.\.venv\Scripts\python.exe -m streamlit run app\streamlit_app.py
 ```
 
 Open <http://localhost:8501>. The backend listens on the configured host and
 port; the frontend uses `STREAMLIT_API_BASE_URL`. The first embedding operation
 may require network access to fetch model weights. Answer generation requires a
-valid OpenAI credential and can incur provider charges.
+valid credential for the selected provider and can incur provider charges.
 
 ## Docker
 
@@ -225,6 +232,24 @@ charges. Reports are written to unique JSON and CSV files under
 `artifacts/evaluations/` unless `output_directory=None` is specified. Prior
 reports are not overwritten.
 
+### Synthetic retrieval benchmark
+
+On 2026-12-18, a retrieval-only run used three manually reviewed questions
+based on the clearly labelled synthetic E2E PDF. It evaluated six retrievals
+for K values 1 and 3 with the local MiniLM embeddings. The small sample is a
+pipeline smoke benchmark, not a representative quality estimate.
+
+| K | Precision@K | Recall@K | MRR | Hit Rate@K |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 0.333 | 0.333 | 0.333 | 0.333 |
+| 3 | 0.222 | 0.667 | 0.500 | 0.667 |
+
+Answer and citation metrics are unavailable because this was a retrieval-only
+run. The JSON and CSV reports are stored locally under
+`artifacts/evaluations/` and are excluded from Git. The first retrieval
+included model initialization, so the aggregate latency is a cold-start
+measurement and should not be treated as steady-state performance.
+
 Example:
 
 ```python
@@ -240,8 +265,20 @@ print(report.to_dict())
 
 ## Screenshots
 
-Screenshots are not available yet. This section will be updated with genuine
-application screenshots after they have been captured.
+These are genuine local application screenshots. The ingestion image shows the
+successful indexing of three pages and three chunks. The live Gemini request
+in this run timed out, so no successful answer or citation screenshot is
+presented.
+
+![ResearchMind dashboard and collection metrics](docs/screenshots/dashboard-live-20261218.jpg)
+
+![Successful synthetic PDF ingestion](docs/screenshots/ingestion-success-20261218.jpg)
+
+![FastAPI OpenAPI documentation](docs/screenshots/api-docs-20261218.jpg)
+
+The query failure diagnostic capture is available at
+`docs/screenshots/query-failure-20261218.jpg` for local troubleshooting. It
+shows the generic timeout error and request ID, not an answer or citation.
 
 ## Testing and quality checks
 
@@ -258,10 +295,27 @@ Unit and integration tests generate synthetic PDFs and use temporary Chroma
 databases. Embedding and LLM calls are mocked. No test result should be
 interpreted as real model quality or a production performance benchmark.
 
-Latest local verification on Python 3.12.10: 160 tests passed; Ruff lint,
-formatting of the reviewed modules, and `pip check` passed. Tests use a
-synthetic encoder and mock LLM, so this does not verify real model inference.
-Docker was unavailable in the verification environment.
+Latest local verification on Python 3.12.10: 175 tests passed; Ruff lint,
+formatting checks on the documented modules, and `pip check` passed. Tests use
+a synthetic encoder and mock LLM, so they do not verify real answer generation.
+Two separately authorized live Gemini requests timed out before returning a
+response; neither was retried. Docker is unavailable in the current
+environment.
+
+### Gemini generation diagnostic
+
+The configured provider is Gemini and the model is `gemini-3.8-flash`; a
+credential was present without logging its value. The checked-in/local
+configuration defaults to `LLM_TIMEOUT_SECONDS=30`. The final authorized test
+ran FastAPI with a process-scoped 60-second override, leaving `.env` unchanged.
+The installed `google-genai` Interactions client interprets its per-call timeout
+in seconds. DNS, TCP port 443, and TLS negotiation to Google's API host
+succeeded, but this does not authenticate or call the API. Both authorized
+live tests timed out while reading the TLS connection. The latest request was
+classified as `llm_timeout`; it returned no answer or citations and was not
+retried. The precise cause (local network path versus remote service delay)
+and project-specific access/quota remain unconfirmed. Google currently
+includes `gemini-3.8-flash` in its [Gemini API examples](https://ai.google.dev/gemini-api/docs).
 
 ## Security and limitations
 
@@ -279,7 +333,8 @@ Docker was unavailable in the verification environment.
   against supplied chunk IDs, but automated checks cannot prove each claim is
   factually supported.
 - Evaluation quality depends on the coverage and correctness of human-reviewed
-  labels. No benchmark scores are published here.
+  labels. The small synthetic smoke scores above should not be generalized to
+  other papers or questions.
 
 ## Future improvements
 

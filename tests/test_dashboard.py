@@ -89,6 +89,40 @@ def test_dashboard_uses_api_for_queries_and_preserves_history(
     )
 
 
+def test_dashboard_displays_request_id_for_query_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import streamlit as st
+
+    from app import api_client
+
+    request_id = "b" * 32
+    fake_client = Mock()
+    fake_client.documents.return_value = {
+        "collection_name": "test_collection",
+        "record_count": 1,
+        "embedding_dimension": 384,
+    }
+    fake_client.query.side_effect = APIClientError(
+        "The research workflow could not complete this question.",
+        status_code=502,
+        request_id=request_id,
+    )
+    monkeypatch.setattr(api_client, "ResearchMindAPIClient", lambda *args: fake_client)
+    st.cache_resource.clear()
+
+    result = AppTest.from_file(
+        str(Path(__file__).parents[1] / "app" / "streamlit_app.py")
+    ).run()
+    result.chat_input[0].set_value("Which finding is supported?")
+    result.run()
+
+    fake_client.query.assert_called_once_with("Which finding is supported?")
+    assert any(request_id in item.value for item in result.error)
+    assert request_id in result.session_state["researchmind_messages"][-1]["content"]
+    assert not any("traceback" in item.value.lower() for item in result.error)
+
+
 def test_dashboard_shows_safe_backend_connection_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

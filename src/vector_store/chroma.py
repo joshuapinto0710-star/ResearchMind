@@ -12,9 +12,11 @@ from typing import Protocol
 
 import chromadb
 
+from src.paths import PROJECT_ROOT, resolve_project_path
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_PERSIST_DIRECTORY = Path("data/vector_store")
+DEFAULT_PERSIST_DIRECTORY = PROJECT_ROOT / "data" / "vector_store"
 DEFAULT_COLLECTION_NAME = "researchmind_vectors"
 _EMPTY_METADATA_KEY = "_researchmind_empty_metadata"
 _METADATA_JSON_KEY = "_researchmind_metadata_json"
@@ -86,16 +88,16 @@ class VectorSearchHit:
     distance: float
 
 
-def _validate_metadata(metadata: Mapping[str, MetadataValue]) -> dict[str, MetadataValue]:
+def _validate_metadata(
+    metadata: Mapping[str, MetadataValue],
+) -> dict[str, MetadataValue]:
     if not isinstance(metadata, Mapping):
         raise VectorRecordValidationError("metadata must be a mapping")
 
     validated: dict[str, MetadataValue] = {}
     for key, value in metadata.items():
         if not isinstance(key, str) or not key.strip():
-            raise VectorRecordValidationError(
-                "metadata keys must be non-empty strings"
-            )
+            raise VectorRecordValidationError("metadata keys must be non-empty strings")
         if key == "chroma:document":
             raise VectorRecordValidationError(
                 "metadata key 'chroma:document' is reserved by ChromaDB"
@@ -189,14 +191,13 @@ class ChromaVectorStore:
         persist_directory: str | Path = DEFAULT_PERSIST_DIRECTORY,
         collection_name: str = DEFAULT_COLLECTION_NAME,
     ) -> None:
-        self.persist_directory = Path(persist_directory)
+        self.persist_directory = resolve_project_path(persist_directory)
         self.collection_name = collection_name
         self._deleted = False
 
         try:
-            self._client = chromadb.PersistentClient(
-                path=str(self.persist_directory)
-            )
+            self.persist_directory.mkdir(parents=True, exist_ok=True)
+            self._client = chromadb.PersistentClient(path=str(self.persist_directory))
             self._collection = self._client.get_or_create_collection(
                 name=collection_name,
                 metadata={"hnsw:space": "cosine"},
@@ -272,10 +273,7 @@ class ChromaVectorStore:
             )
         batch_dimension = dimensions.pop()
         existing_dimension = self._existing_dimension()
-        if (
-            existing_dimension is not None
-            and batch_dimension != existing_dimension
-        ):
+        if existing_dimension is not None and batch_dimension != existing_dimension:
             raise EmbeddingDimensionError(
                 f"embedding dimension {batch_dimension} does not match the "
                 f"collection dimension {existing_dimension}"
@@ -320,8 +318,7 @@ class ChromaVectorStore:
                 self.collection_name,
             )
             raise VectorStorePersistenceError(
-                f"Could not write records to collection "
-                f"{self.collection_name!r}: {exc}"
+                f"Could not write records to collection {self.collection_name!r}: {exc}"
             ) from exc
 
         logger.info(
@@ -400,7 +397,9 @@ class ChromaVectorStore:
                 include=["documents", "metadatas", "distances"],
             )
         except Exception as exc:
-            logger.exception("Vector query failed for collection %s", self.collection_name)
+            logger.exception(
+                "Vector query failed for collection %s", self.collection_name
+            )
             raise VectorStorePersistenceError(
                 f"Could not query collection {self.collection_name!r}: {exc}"
             ) from exc
@@ -472,8 +471,7 @@ class ChromaVectorStore:
         try:
             collections = self._client.list_collections()
             return tuple(
-                item if isinstance(item, str) else item.name
-                for item in collections
+                item if isinstance(item, str) else item.name for item in collections
             )
         except Exception as exc:
             logger.exception("Unable to list ChromaDB collections")

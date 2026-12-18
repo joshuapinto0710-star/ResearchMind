@@ -21,6 +21,7 @@ from src.evaluation import (
     evaluate_retrieval,
     measure_call,
 )
+from src.generation import GenerationSettings
 
 
 def _sample(**overrides: object) -> EvaluationSample:
@@ -329,8 +330,19 @@ def test_runner_infers_model_and_collection_configuration() -> None:
     retriever = SimpleNamespace(
         embedder=embedder, vector_store=store, query=lambda *args, **kwargs: ()
     )
+    workflow = SimpleNamespace(
+        settings=GenerationSettings(
+            _env_file=None,
+            provider="gemini",
+            gemini_model="gemini-test-model",
+        )
+    )
     report = BenchmarkRunner(
-        EvaluationDataset(dataset_id="config", samples=(_sample(),)), retriever
+        EvaluationDataset(dataset_id="config", samples=(_sample(),)),
+        retriever,
+        workflow=workflow,
     ).run(top_k_values=(1,), output_directory=None)
     assert report.model_configuration["embedding_model"] == "test-embedding"
+    assert report.model_configuration["answer_provider"] == "gemini"
+    assert report.model_configuration["answer_model"] == "gemini-test-model"
     assert report.retrieval_configuration["collection_name"] == "test-collection"

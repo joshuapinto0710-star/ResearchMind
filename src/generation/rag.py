@@ -18,7 +18,7 @@ from src.generation.llm import (
     GroundedAnswerPayload,
     LLMError,
     MalformedLLMResponseError,
-    OpenAIAnswerClient,
+    create_answer_client,
 )
 from src.retrieval import RetrievalError, RetrievalResult, SemanticRetriever
 
@@ -88,7 +88,7 @@ class ModelInformation(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    provider: str = "openai"
+    provider: str = "gemini"
     name: str
 
 
@@ -118,9 +118,7 @@ class RAGGenerator:
     ) -> None:
         self.settings = GenerationSettings() if settings is None else settings
         self.llm_client = (
-            OpenAIAnswerClient(self.settings)
-            if llm_client is None
-            else llm_client
+            create_answer_client(self.settings) if llm_client is None else llm_client
         )
         self.retriever = SemanticRetriever() if retriever is None else retriever
         self.context_builder = (
@@ -233,7 +231,9 @@ class RAGGenerator:
                 insufficient_context=True,
                 sources=(),
                 retrieval=retrieval_metadata,
-                model=ModelInformation(name=self.settings.model),
+                model=ModelInformation(
+                    provider=self.settings.provider, name=self.settings.active_model
+                ),
             )
 
         allowed_chunk_ids = tuple(source.chunk_id for source in context.sources)
@@ -247,9 +247,7 @@ class RAGGenerator:
             raise
         except Exception as exc:
             logger.exception("Unexpected answer generation failure")
-            raise LLMError(
-                f"Answer generation failed ({type(exc).__name__})"
-            ) from exc
+            raise LLMError(f"Answer generation failed ({type(exc).__name__})") from exc
 
         source_by_id = {source.chunk_id: source for source in context.sources}
         unprovided_ids = set(answer.supporting_chunk_ids) - source_by_id.keys()
@@ -271,5 +269,7 @@ class RAGGenerator:
             insufficient_context=answer.insufficient_context,
             sources=citations,
             retrieval=retrieval_metadata,
-            model=ModelInformation(name=self.settings.model),
+            model=ModelInformation(
+                provider=self.settings.provider, name=self.settings.active_model
+            ),
         )

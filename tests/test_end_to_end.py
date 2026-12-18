@@ -126,8 +126,9 @@ def run_local_workflow(root: Path) -> tuple[dict[str, float], dict[str, Any]]:
 
     settings = GenerationSettings(
         _env_file=None,
+        provider="gemini",
         api_key=None,
-        model="offline-test-model",
+        gemini_model="offline-test-model",
         top_k=2,
     )
     generator = RAGGenerator(

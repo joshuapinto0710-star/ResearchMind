@@ -13,6 +13,7 @@ from pydantic import SecretStr, ValidationError
 from src.generation import (
     ContextBuilder,
     ContextConstructionError,
+    GeminiAnswerClient,
     GenerationSettings,
     GroundedAnswerPayload,
     LLMAPIError,
@@ -22,7 +23,9 @@ from src.generation import (
     OpenAIAnswerClient,
     RAGGenerator,
     SourceReference,
+    create_answer_client,
 )
+from src.generation.llm import GEMINI_ANSWER_SCHEMA, SYSTEM_INSTRUCTIONS
 from src.retrieval import RetrievalResult
 
 
@@ -47,9 +50,15 @@ def _result(
     return RetrievalResult(
         chunk_id=chunk_id,
         text=text,
-        source_filename=details.get("filename") if isinstance(details.get("filename"), str) else None,
-        source_path=details.get("source_path") if isinstance(details.get("source_path"), str) else None,
-        page_number=details.get("page_number") if isinstance(details.get("page_number"), int) else None,
+        source_filename=details.get("filename")
+        if isinstance(details.get("filename"), str)
+        else None,
+        source_path=details.get("source_path")
+        if isinstance(details.get("source_path"), str)
+        else None,
+        page_number=details.get("page_number")
+        if isinstance(details.get("page_number"), int)
+        else None,
         metadata=details,
         similarity_score=score,
         distance=1.0 - score,
@@ -85,7 +94,9 @@ class _AnswerClient:
         self.calls: list[tuple[str, str, tuple[str, ...]]] = []
         self.error: Exception | None = None
 
-    def generate(self, question: str, context_json: str, allowed_chunk_ids: tuple[str, ...]) -> GroundedAnswerPayload:
+    def generate(
+        self, question: str, context_json: str, allowed_chunk_ids: tuple[str, ...]
+    ) -> GroundedAnswerPayload:
         self.calls.append((question, context_json, allowed_chunk_ids))
         if self.error:
             raise self.error
@@ -110,8 +121,40 @@ class _FakeOpenAI:
         self.responses = responses
 
 
+class _FakeInteractions:
+    def __init__(self, output_text: str | None = None) -> None:
+        self.output_text = output_text
+        self.error: Exception | None = None
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        if self.error:
+            raise self.error
+        return SimpleNamespace(output_text=self.output_text)
+
+
+class _FakeGemini:
+    def __init__(self, interactions: _FakeInteractions) -> None:
+        self.interactions = interactions
+
+
 def _settings(**overrides: Any) -> GenerationSettings:
-    values: dict[str, Any] = {"api_key": SecretStr("test-key")}
+    values: dict[str, Any] = {
+        "_env_file": None,
+        "provider": "openai",
+        "api_key": SecretStr("test-key"),
+    }
+    values.update(overrides)
+    return GenerationSettings(**values)
+
+
+def _gemini_settings(**overrides: Any) -> GenerationSettings:
+    values: dict[str, Any] = {
+        "_env_file": None,
+        "provider": "gemini",
+        "gemini_api_key": SecretStr("test-key"),
+    }
     values.update(overrides)
     return GenerationSettings(**values)
 
@@ -201,6 +244,7 @@ def test_successful_answer_has_allowlisted_source_attribution() -> None:
         ),
     )
     assert response.model.name == "gpt-4o-mini"
+    assert response.model.provider == "openai"
 
 
 def test_context_budget_can_exclude_every_source() -> None:
@@ -230,6 +274,125 @@ def test_missing_api_key_has_specific_error() -> None:
         OpenAIAnswerClient(GenerationSettings(api_key=SecretStr("")))
 
 
+def test_gemini_requires_its_own_api_key() -> None:
+    with pytest.raises(MissingAPIKeyError, match="GEMINI_API_KEY"):
+        GeminiAnswerClient(_gemini_settings(gemini_api_key=SecretStr("")))
+
+
+def test_gemini_interactions_request_and_citations() -> None:
+    output = json.dumps(
+        {
+            "answer": "The source supports this claim.",
+            "insufficient_context": False,
+            "supporting_chunk_ids": ["source-1"],
+        }
+    )
+    interactions = _FakeInteractions(output)
+    settings = _gemini_settings(
+        gemini_model="custom-gemini-model",
+        temperature=0.2,
+        max_output_tokens=333,
+        timeout_seconds=12.0,
+    )
+    client = GeminiAnswerClient(settings, client=_FakeGemini(interactions))
+
+    answer = client.generate(
+        "question", '[{"chunk_id":"source-1","text":"evidence"}]', ("source-1",)
+    )
+
+    request = interactions.calls[0]
+    assert request["model"] == "custom-gemini-model"
+    assert request["system_instruction"] == SYSTEM_INSTRUCTIONS
+    assert json.loads(request["input"]) == {
+        "question": "question",
+        "retrieved_sources": [{"chunk_id": "source-1", "text": "evidence"}],
+    }
+    assert request["generation_config"] == {
+        "temperature": 0.2,
+        "max_output_tokens": 333,
+    }
+    assert request["response_format"]["mime_type"] == "application/json"
+    assert request["response_format"]["schema"] == GEMINI_ANSWER_SCHEMA
+    assert request["store"] is False
+    assert request["timeout"] == 12.0
+    assert answer.supporting_chunk_ids == ["source-1"]
+
+
+def test_gemini_timeout_and_api_failures_are_sanitized() -> None:
+    interactions = _FakeInteractions()
+    interactions.error = TimeoutError("private timeout details")
+    client = GeminiAnswerClient(_gemini_settings(), client=_FakeGemini(interactions))
+    with pytest.raises(
+        LLMTimeoutError, match="Gemini answer request timed out"
+    ) as error:
+        client.generate("question", "[]", ())
+    assert "private timeout details" not in str(error.value)
+
+    sdk_timeout_type = type(
+        "APITimeoutError",
+        (Exception,),
+        {"__module__": "google.genai._interactions"},
+    )
+    interactions.error = sdk_timeout_type("private SDK timeout details")
+    with pytest.raises(
+        LLMTimeoutError, match="Gemini answer request timed out"
+    ) as sdk_error:
+        client.generate("question", "[]", ())
+    assert "private SDK timeout details" not in str(sdk_error.value)
+
+    interactions.error = RuntimeError("private api key material")
+    with pytest.raises(LLMAPIError, match="Gemini answer request failed") as error:
+        client.generate("question", "[]", ())
+    assert "private api key material" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "not-json",
+        json.dumps(
+            {
+                "answer": "Unsupported citation.",
+                "insufficient_context": False,
+                "supporting_chunk_ids": ["not-allowed"],
+            }
+        ),
+    ],
+)
+def test_gemini_rejects_malformed_or_fabricated_responses(output: str) -> None:
+    client = GeminiAnswerClient(
+        _gemini_settings(),
+        client=_FakeGemini(_FakeInteractions(output)),
+    )
+    with pytest.raises(MalformedLLMResponseError):
+        client.generate("question", "[]", ("allowed",))
+
+
+def test_provider_environment_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", " GEmInI ")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-environment-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-test-model")
+    monkeypatch.setenv("LLM_TEMPERATURE", "0.4")
+    monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "420")
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "17")
+
+    settings = GenerationSettings(_env_file=None)
+
+    assert settings.provider == "gemini"
+    assert settings.active_model == "gemini-test-model"
+    assert settings.active_api_key is not None
+    assert settings.active_api_key.get_secret_value() == "test-environment-key"
+    assert settings.credentials_configured
+    assert settings.temperature == 0.4
+    assert settings.max_output_tokens == 420
+    assert settings.timeout_seconds == 17
+    monkeypatch.setattr(
+        "src.generation.llm.genai.Client",
+        lambda **_: _FakeGemini(_FakeInteractions()),
+    )
+    assert isinstance(create_answer_client(settings), GeminiAnswerClient)
+
+
 @pytest.mark.parametrize(
     ("output", "exception"),
     [
@@ -239,10 +402,10 @@ def test_missing_api_key_has_specific_error() -> None:
         ('{"answer":""}', MalformedLLMResponseError),
     ],
 )
-def test_malformed_llm_response_errors(output: str | None, exception: type[Exception]) -> None:
-    client = OpenAIAnswerClient(
-        _settings(), client=_FakeOpenAI(_FakeResponses(output))
-    )
+def test_malformed_llm_response_errors(
+    output: str | None, exception: type[Exception]
+) -> None:
+    client = OpenAIAnswerClient(_settings(), client=_FakeOpenAI(_FakeResponses(output)))
     with pytest.raises(exception):
         client.generate("question", "[]", ())
 
@@ -348,6 +511,21 @@ def test_configuration_validation() -> None:
     example_settings = GenerationSettings(_env_file=".env.example")
     assert example_settings.top_k == 5
     assert example_settings.score_threshold is None
+    assert not example_settings.credentials_configured
+
+
+def test_rag_reports_configured_gemini_provider_and_model() -> None:
+    generator, _, _ = _generator(
+        llm=_AnswerClient(),
+        provider="gemini",
+        gemini_model="gemini-test-model",
+        gemini_api_key=SecretStr("test-key"),
+    )
+
+    response = generator.answer("What is supported?")
+
+    assert response.model.provider == "gemini"
+    assert response.model.name == "gemini-test-model"
 
 
 def test_openai_request_uses_configured_values_and_disables_storage() -> None:

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from pydantic import Field, field_validator
 
 from src.generation import GenerationSettings
+from src.paths import PROJECT_ROOT, resolve_project_path
 
 
 class Settings(GenerationSettings):
@@ -22,7 +23,8 @@ class Settings(GenerationSettings):
         default="http://127.0.0.1:8000", validation_alias="STREAMLIT_API_BASE_URL"
     )
     chroma_persist_directory: Path = Field(
-        default=Path("data/vector_store"), validation_alias="CHROMA_PERSIST_DIRECTORY"
+        default=PROJECT_ROOT / "data" / "vector_store",
+        validation_alias="CHROMA_PERSIST_DIRECTORY",
     )
     chroma_collection_name: str = Field(
         default="researchmind_vectors", validation_alias="CHROMA_COLLECTION_NAME"
@@ -52,6 +54,13 @@ class Settings(GenerationSettings):
         if not cleaned:
             raise ValueError("value must not be empty")
         return cleaned
+
+    @field_validator("chroma_persist_directory", mode="before")
+    @classmethod
+    def resolve_chroma_persist_directory(cls, value: str | Path) -> Path:
+        """Anchor relative Chroma paths to the ResearchMind project root."""
+
+        return resolve_project_path(value)
 
     @field_validator("allowed_file_types")
     @classmethod

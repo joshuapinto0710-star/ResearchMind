@@ -81,7 +81,11 @@ def _upload_panel(client: ResearchMindAPIClient) -> None:
                 else:
                     st.info(f"{result['filename']}: {result['message']}")
             except APIClientError as exc:
-                logger.warning("PDF upload request failed (status=%s)", exc.status_code)
+                logger.warning(
+                    "PDF upload request failed (status=%s, request_id=%s)",
+                    exc.status_code,
+                    exc.request_id,
+                )
                 if exc.status_code is not None and 400 <= exc.status_code < 500:
                     st.session_state["researchmind_upload_hashes"].add(digest)
                     refresh_library = True
@@ -152,7 +156,11 @@ def _chat_panel(client: ResearchMindAPIClient) -> None:
                 }
             )
         except APIClientError as exc:
-            logger.warning("Research query request failed (status=%s)", exc.status_code)
+            logger.warning(
+                "Research query request failed (status=%s, request_id=%s)",
+                exc.status_code,
+                exc.request_id,
+            )
             message = str(exc)
             st.error(message)
             st.session_state["researchmind_messages"].append(
@@ -171,7 +179,9 @@ def main() -> None:
         collection = client.documents()
     except APIClientError as exc:
         logger.warning(
-            "Could not load backend collection summary (status=%s)", exc.status_code
+            "Could not load backend collection summary (status=%s, request_id=%s)",
+            exc.status_code,
+            exc.request_id,
         )
         st.error(f"ResearchMind backend unavailable: {exc}")
         return

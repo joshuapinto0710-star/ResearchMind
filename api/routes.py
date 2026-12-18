@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Annotated
 
@@ -42,6 +43,14 @@ def _request_id(request: Request) -> str:
     return request.state.request_id
 
 
+def _diagnostic_value(value: object, pattern: str, fallback: str) -> str:
+    """Allow only bounded identifiers and source locations into diagnostic logs."""
+
+    if isinstance(value, str) and re.fullmatch(pattern, value):
+        return value
+    return fallback
+
+
 @router.get("/", response_model=ApplicationInfo)
 def application_info(
     settings: Annotated[Settings, Depends(get_settings)],
@@ -72,9 +81,7 @@ def readiness(
     """Check API config and local vector storage without paid model calls."""
 
     checks = {
-        "llm_credentials_configured": bool(
-            settings.api_key and settings.api_key.get_secret_value().strip()
-        ),
+        "llm_credentials_configured": settings.credentials_configured,
         "embedding_pipeline_configured": getattr(resources, "embedder", None)
         is not None,
         "vector_store_available": False,
@@ -183,11 +190,27 @@ def query_documents(
     started = time.perf_counter()
     result = workflow.run(body.question)
     if result["completion_status"] == "failed":
-        code = (result.get("error") or {}).get("code", "workflow_failure")
-        logger.warning(
-            "Research workflow failed (%s)",
-            code,
-            extra={"request_id": _request_id(request)},
+        error = result.get("error") or {}
+        logger.error(
+            "Research workflow failed",
+            extra={
+                "request_id": _request_id(request),
+                "failure_code": _diagnostic_value(
+                    error.get("code"),
+                    r"[A-Za-z_][A-Za-z0-9_]{0,63}",
+                    "workflow_failure",
+                ),
+                "exception_class": _diagnostic_value(
+                    error.get("exception_class"),
+                    r"[A-Za-z_][A-Za-z0-9_]{0,63}",
+                    "unavailable",
+                ),
+                "traceback_location": _diagnostic_value(
+                    error.get("traceback_location"),
+                    r"[A-Za-z0-9_.-]{1,128}:[0-9]{1,8}:[A-Za-z0-9_<>.-]{1,128}",
+                    "unavailable",
+                ),
+            },
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

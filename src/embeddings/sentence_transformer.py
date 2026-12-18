@@ -169,10 +169,7 @@ class SentenceTransformerEmbedder:
             raise EmbeddingInferenceError(
                 "Embedding model returned empty or non-finite vectors"
             )
-        if (
-            expected_dimension is not None
-            and matrix.shape[1] != expected_dimension
-        ):
+        if expected_dimension is not None and matrix.shape[1] != expected_dimension:
             raise EmbeddingInferenceError(
                 "Embedding model returned a vector dimension inconsistent "
                 "with its declared or previously observed dimension"
@@ -185,10 +182,7 @@ class SentenceTransformerEmbedder:
             )
         normalized = matrix / norms
         self._embedding_dimension = matrix.shape[1]
-        return tuple(
-            tuple(float(value) for value in row)
-            for row in normalized
-        )
+        return tuple(tuple(float(value) for value in row) for row in normalized)
 
     def _validate_text_lengths(
         self,
@@ -211,9 +205,7 @@ class SentenceTransformerEmbedder:
             )
 
         limits = [
-            limit
-            for limit in (model_limit, self.max_input_tokens)
-            if limit is not None
+            limit for limit in (model_limit, self.max_input_tokens) if limit is not None
         ]
         effective_limit = min(limits)
         tokenizer = getattr(model, "tokenizer", None)
