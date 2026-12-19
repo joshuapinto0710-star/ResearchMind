@@ -15,6 +15,7 @@ from src.generation import (
     GenerationSettings,
     GroundedAnswerPayload,
     LLMAPIError,
+    LLMAuthenticationError,
     LLMTimeoutError,
     ModelInformation,
     RAGGenerator,
@@ -405,6 +406,7 @@ def test_chained_exception_diagnostic_points_to_root_cause() -> None:
     [
         (LLMAPIError("private detail"), "llm_failure"),
         (LLMTimeoutError("private detail"), "llm_timeout"),
+        (LLMAuthenticationError("private detail"), "llm_authentication_failure"),
     ],
 )
 def test_llm_failures_return_structured_error(
@@ -420,6 +422,7 @@ def test_llm_failures_return_structured_error(
     assert result["completion_status"] == "failed"
     assert result["error"]["code"] == expected_code
     assert "private detail" not in result["error"]["message"]
+    assert result["retrieved_documents"][0].chunk_id == "chunk-1"
 
 
 def test_invalid_workflow_state_routes_to_structured_failure() -> None:

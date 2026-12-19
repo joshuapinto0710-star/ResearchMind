@@ -4,8 +4,10 @@ from .config import GenerationSettings
 from .context import BuiltContext, ContextBuilder, ContextConstructionError
 from .llm import (
     GeminiAnswerClient,
+    GroqAnswerClient,
     GroundedAnswerPayload,
     LLMAPIError,
+    LLMAuthenticationError,
     LLMConfigurationError,
     LLMError,
     LLMTimeoutError,
@@ -33,8 +35,10 @@ __all__ = [
     "GenerationResponse",
     "GenerationRetrievalError",
     "GenerationSettings",
+    "GroqAnswerClient",
     "GroundedAnswerPayload",
     "LLMAPIError",
+    "LLMAuthenticationError",
     "LLMConfigurationError",
     "LLMError",
     "LLMTimeoutError",

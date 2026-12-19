@@ -18,7 +18,7 @@ class GenerationSettings(BaseSettings):
         populate_by_name=True,
     )
 
-    provider: Literal["gemini", "openai"] = Field(
+    provider: Literal["gemini", "groq", "openai"] = Field(
         default="gemini", validation_alias="LLM_PROVIDER"
     )
     api_key: SecretStr | None = Field(
@@ -32,6 +32,15 @@ class GenerationSettings(BaseSettings):
     )
     gemini_model: str = Field(
         default="gemini-3.8-flash", validation_alias="GEMINI_MODEL"
+    )
+    groq_api_key: SecretStr | None = Field(
+        default=None, validation_alias="GROQ_API_KEY"
+    )
+    groq_model: str = Field(
+        default="openai/gpt-oss-120b", validation_alias="GROQ_MODEL"
+    )
+    groq_base_url: str = Field(
+        default="https://api.groq.com/openai/v1", validation_alias="GROQ_BASE_URL"
     )
     temperature: float = Field(
         default=0.0,
@@ -49,6 +58,7 @@ class GenerationSettings(BaseSettings):
     timeout_seconds: float = Field(
         default=30.0,
         gt=0.0,
+        le=120.0,
         validation_alias=AliasChoices("LLM_TIMEOUT_SECONDS", "OPENAI_TIMEOUT_SECONDS"),
     )
     context_char_budget: int = Field(
@@ -64,12 +74,20 @@ class GenerationSettings(BaseSettings):
         validation_alias="RAG_SCORE_THRESHOLD",
     )
 
-    @field_validator("model", "gemini_model")
+    @field_validator("model", "gemini_model", "groq_model")
     @classmethod
     def validate_model(cls, value: str) -> str:
         normalized = value.strip()
         if not normalized:
             raise ValueError("model must not be empty")
+        return normalized
+
+    @field_validator("groq_base_url")
+    @classmethod
+    def validate_groq_base_url(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("GROQ_BASE_URL must not be empty")
         return normalized
 
     @field_validator("provider", mode="before")
@@ -91,13 +109,21 @@ class GenerationSettings(BaseSettings):
     def active_api_key(self) -> SecretStr | None:
         """Return the credential selected by the configured LLM provider."""
 
-        return self.gemini_api_key if self.provider == "gemini" else self.api_key
+        if self.provider == "groq":
+            return self.groq_api_key
+        if self.provider == "openai":
+            return self.api_key
+        return self.gemini_api_key
 
     @property
     def active_model(self) -> str:
         """Return the model selected by the configured LLM provider."""
 
-        return self.gemini_model if self.provider == "gemini" else self.model
+        if self.provider == "groq":
+            return self.groq_model
+        if self.provider == "openai":
+            return self.model
+        return self.gemini_model
 
     @property
     def credentials_configured(self) -> bool:

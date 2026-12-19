@@ -10,7 +10,8 @@ from typing import Any, Protocol
 import httpx
 from google import genai
 from google.genai import errors as genai_errors
-from openai import APIError, APITimeoutError, OpenAI, OpenAIError
+from google.genai import types as genai_types
+from openai import APIError, APIStatusError, APITimeoutError, OpenAI, OpenAIError
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -65,6 +66,15 @@ GEMINI_ANSWER_SCHEMA: dict[str, Any] = {
     "required": ["answer", "insufficient_context", "supporting_chunk_ids"],
 }
 
+GROQ_ANSWER_SCHEMA: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": ANSWER_SCHEMA["name"],
+        "strict": True,
+        "schema": ANSWER_SCHEMA["schema"],
+    },
+}
+
 
 class LLMError(RuntimeError):
     """Base exception for language model configuration or response failures."""
@@ -80,6 +90,10 @@ class LLMConfigurationError(LLMError):
 
 class LLMAPIError(LLMError):
     """Raised when the OpenAI API request fails."""
+
+
+class LLMAuthenticationError(LLMAPIError):
+    """Raised when the selected provider rejects its credentials."""
 
 
 class LLMTimeoutError(LLMAPIError):
@@ -116,12 +130,24 @@ class _OpenAIClient(Protocol):
     responses: _ResponsesResource
 
 
-class _InteractionsResource(Protocol):
-    def create(self, **kwargs: Any) -> Any: ...
+class _ModelsResource(Protocol):
+    def generate_content(self, **kwargs: Any) -> Any: ...
 
 
 class _GeminiClient(Protocol):
-    interactions: _InteractionsResource
+    models: _ModelsResource
+
+
+class _ChatCompletionsResource(Protocol):
+    def create(self, **kwargs: Any) -> Any: ...
+
+
+class _ChatNamespace(Protocol):
+    completions: _ChatCompletionsResource
+
+
+class _GroqClient(Protocol):
+    chat: _ChatNamespace
 
 
 def _prepare_user_input(question: str, context_json: str) -> str:
@@ -271,7 +297,7 @@ class OpenAIAnswerClient:
 
 
 class GeminiAnswerClient:
-    """Use Google's official Gemini Interactions API for grounded answers."""
+    """Use Google's official Gemini generate_content API for grounded answers."""
 
     def __init__(
         self,
@@ -282,6 +308,7 @@ class GeminiAnswerClient:
         self.settings = settings
         if client is not None:
             self._client = client
+            self._owns_client = False
             return
         if not _usable_api_key(settings.gemini_api_key):
             raise MissingAPIKeyError(
@@ -291,8 +318,13 @@ class GeminiAnswerClient:
 
         try:
             self._client = genai.Client(
-                api_key=settings.gemini_api_key.get_secret_value()
+                api_key=settings.gemini_api_key.get_secret_value(),
+                http_options=genai_types.HttpOptions(
+                    timeout=int(settings.timeout_seconds * 1000),
+                    retry_options=genai_types.HttpRetryOptions(attempts=1),
+                ),
             )
+            self._owns_client = True
         except Exception as exc:
             logger.error("Could not configure Gemini client (%s)", type(exc).__name__)
             raise LLMConfigurationError(
@@ -308,57 +340,209 @@ class GeminiAnswerClient:
         """Request and validate structured output with allowlisted citations."""
 
         user_input = _prepare_user_input(question, context_json)
+        config = genai_types.GenerateContentConfig(
+            system_instruction=SYSTEM_INSTRUCTIONS,
+            temperature=self.settings.temperature,
+            max_output_tokens=self.settings.max_output_tokens,
+            response_mime_type="application/json",
+            response_json_schema=GEMINI_ANSWER_SCHEMA,
+            http_options=genai_types.HttpOptions(
+                timeout=int(self.settings.timeout_seconds * 1000),
+                retry_options=genai_types.HttpRetryOptions(attempts=1),
+            ),
+        )
         try:
-            response = self._client.interactions.create(
+            response = self._client.models.generate_content(
                 model=self.settings.gemini_model,
-                system_instruction=SYSTEM_INSTRUCTIONS,
-                input=user_input,
-                generation_config={
-                    "temperature": self.settings.temperature,
-                    "max_output_tokens": self.settings.max_output_tokens,
-                },
-                response_format={
-                    "type": "text",
-                    "mime_type": "application/json",
-                    "schema": GEMINI_ANSWER_SCHEMA,
-                },
-                store=False,
-                timeout=self.settings.timeout_seconds,
+                contents=user_input,
+                config=config,
             )
         except (httpx.TimeoutException, TimeoutError) as exc:
             logger.warning("Gemini answer request timed out")
             raise LLMTimeoutError("Gemini answer request timed out") from exc
         except genai_errors.APIError as exc:
-            if getattr(exc, "code", None) in (408, 504, "408", "504"):
-                logger.warning("Gemini answer request timed out")
+            error_code = getattr(exc, "code", None)
+            error_status = getattr(exc, "status", None)
+            if error_code in (408, 504, "408", "504"):
+                logger.warning(
+                    "Gemini answer request timed out (code=%s, status=%s)",
+                    error_code,
+                    error_status,
+                )
                 raise LLMTimeoutError("Gemini answer request timed out") from exc
-            logger.error("Gemini answer request failed (%s)", type(exc).__name__)
+            if error_code in (401, 403, "401", "403"):
+                logger.error(
+                    "Gemini authentication failed (%s, code=%s, status=%s)",
+                    type(exc).__name__,
+                    error_code,
+                    error_status,
+                )
+                raise LLMAuthenticationError("Gemini authentication failed") from exc
+            logger.error(
+                "Gemini answer request failed (%s, code=%s, status=%s)",
+                type(exc).__name__,
+                error_code,
+                error_status,
+            )
             raise LLMAPIError(
                 f"Gemini answer request failed ({type(exc).__name__})"
             ) from exc
         except Exception as exc:
             if _is_gemini_timeout_error(exc):
-                logger.warning("Gemini answer request timed out")
+                logger.warning(
+                    "Gemini answer request timed out (%s)", type(exc).__name__
+                )
                 raise LLMTimeoutError("Gemini answer request timed out") from exc
             logger.error(
-                "Unexpected Gemini answer request error (%s)", type(exc).__name__
+                "Unexpected Gemini answer request error (%s, cause=%s)",
+                type(exc).__name__,
+                type(exc.__cause__).__name__ if exc.__cause__ else None,
             )
             raise LLMAPIError(
                 f"Gemini answer request failed ({type(exc).__name__})"
             ) from exc
 
         return _validate_answer_text(
-            getattr(response, "output_text", None),
+            getattr(response, "text", None),
             allowed_chunk_ids,
             provider_name="Gemini",
         )
 
+    def close(self) -> None:
+        """Close the SDK transport owned by this answer client."""
+
+        if self._owns_client:
+            self._client.close()
+
+
+class GroqAnswerClient:
+    """Use Groq's OpenAI-compatible Chat Completions API for grounded answers."""
+
+    def __init__(
+        self,
+        settings: GenerationSettings,
+        *,
+        client: _GroqClient | None = None,
+    ) -> None:
+        self.settings = settings
+        if client is not None:
+            self._client = client
+            self._owns_client = False
+            return
+        if not _usable_api_key(settings.groq_api_key):
+            raise MissingAPIKeyError(
+                "GROQ_API_KEY is required for Groq answer generation; set it in "
+                "the environment or the project .env file"
+            )
+
+        try:
+            self._client = OpenAI(
+                api_key=settings.groq_api_key.get_secret_value(),
+                base_url=settings.groq_base_url,
+                timeout=settings.timeout_seconds,
+                max_retries=0,
+            )
+            self._owns_client = True
+        except OpenAIError as exc:
+            logger.error("Could not configure Groq client (%s)", type(exc).__name__)
+            raise LLMConfigurationError(
+                f"Could not configure Groq client ({type(exc).__name__})"
+            ) from exc
+        except Exception as exc:
+            logger.error(
+                "Unexpected Groq client configuration error (%s)",
+                type(exc).__name__,
+            )
+            raise LLMConfigurationError(
+                f"Could not configure Groq client ({type(exc).__name__})"
+            ) from exc
+
+    def generate(
+        self,
+        question: str,
+        context_json: str,
+        allowed_chunk_ids: Sequence[str],
+    ) -> GroundedAnswerPayload:
+        """Request and validate structured JSON output with allowlisted citations."""
+
+        user_input = _prepare_user_input(question, context_json)
+        try:
+            response = self._client.chat.completions.create(
+                model=self.settings.groq_model,
+                messages=[
+                    {"role": "system", "content": SYSTEM_INSTRUCTIONS},
+                    {"role": "user", "content": user_input},
+                ],
+                temperature=self.settings.temperature,
+                max_tokens=self.settings.max_output_tokens,
+                timeout=self.settings.timeout_seconds,
+                response_format=GROQ_ANSWER_SCHEMA,
+            )
+        except (APITimeoutError, httpx.TimeoutException, TimeoutError) as exc:
+            logger.warning("Groq answer request timed out (%s)", type(exc).__name__)
+            raise LLMTimeoutError("Groq answer request timed out") from exc
+        except APIStatusError as exc:
+            status_code = getattr(exc, "status_code", None)
+            if status_code in (408, 504):
+                logger.warning(
+                    "Groq answer request timed out (%s, status=%s)",
+                    type(exc).__name__,
+                    status_code,
+                )
+                raise LLMTimeoutError("Groq answer request timed out") from exc
+            if status_code in (401, 403):
+                logger.error(
+                    "Groq authentication failed (%s, status=%s)",
+                    type(exc).__name__,
+                    status_code,
+                )
+                raise LLMAuthenticationError("Groq authentication failed") from exc
+            logger.error(
+                "Groq answer request failed (%s, status=%s)",
+                type(exc).__name__,
+                status_code,
+            )
+            raise LLMAPIError(
+                f"Groq answer request failed ({type(exc).__name__})"
+            ) from exc
+        except (APIError, OpenAIError) as exc:
+            logger.error("Groq answer request failed (%s)", type(exc).__name__)
+            raise LLMAPIError(
+                f"Groq answer request failed ({type(exc).__name__})"
+            ) from exc
+        except Exception as exc:
+            logger.error(
+                "Unexpected Groq answer request error (%s)", type(exc).__name__
+            )
+            raise LLMAPIError(
+                f"Groq answer request failed ({type(exc).__name__})"
+            ) from exc
+
+        choices = getattr(response, "choices", None)
+        output_text: Any = None
+        if isinstance(choices, Sequence) and choices:
+            message = getattr(choices[0], "message", None)
+            output_text = getattr(message, "content", None)
+        return _validate_answer_text(
+            output_text, allowed_chunk_ids, provider_name="Groq"
+        )
+
+    def close(self) -> None:
+        """Close the SDK transport owned by this answer client."""
+
+        if self._owns_client:
+            close = getattr(self._client, "close", None)
+            if callable(close):
+                close()
+
 
 def create_answer_client(
     settings: GenerationSettings,
-) -> OpenAIAnswerClient | GeminiAnswerClient:
+) -> OpenAIAnswerClient | GeminiAnswerClient | GroqAnswerClient:
     """Build the answer client selected by application settings."""
 
+    if settings.provider == "groq":
+        return GroqAnswerClient(settings)
     if settings.provider == "openai":
         return OpenAIAnswerClient(settings)
     return GeminiAnswerClient(settings)

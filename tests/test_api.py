@@ -125,6 +125,23 @@ def test_root_and_health_endpoints(configured_client) -> None:
     assert health.headers["x-request-id"] == health.json()["request_id"]
 
 
+def test_research_workflow_dependency_closes_request_resources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from api import dependencies
+
+    workflow = Mock()
+    monkeypatch.setattr(dependencies, "SemanticRetriever", lambda **_: Mock())
+    monkeypatch.setattr(dependencies, "ResearchWorkflow", lambda **_: workflow)
+    resources = PipelineResources(embedder=Mock(), vector_store=FakeStore())  # type: ignore[arg-type]
+    dependency = dependencies.get_research_workflow(_settings(), resources)
+
+    assert next(dependency) is workflow
+    dependency.close()
+
+    workflow.close.assert_called_once_with()
+
+
 def test_readiness_checks_config_and_vector_store(configured_client) -> None:
     client, _, _, _ = configured_client
     response = client.get("/ready")

@@ -6,8 +6,12 @@ import json
 from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
+import httpx
 import pytest
+from google.genai import errors as genai_errors
+from openai import APIStatusError, APITimeoutError
 from pydantic import SecretStr, ValidationError
 
 from src.generation import (
@@ -15,8 +19,10 @@ from src.generation import (
     ContextConstructionError,
     GeminiAnswerClient,
     GenerationSettings,
+    GroqAnswerClient,
     GroundedAnswerPayload,
     LLMAPIError,
+    LLMAuthenticationError,
     LLMTimeoutError,
     MalformedLLMResponseError,
     MissingAPIKeyError,
@@ -25,7 +31,11 @@ from src.generation import (
     SourceReference,
     create_answer_client,
 )
-from src.generation.llm import GEMINI_ANSWER_SCHEMA, SYSTEM_INSTRUCTIONS
+from src.generation.llm import (
+    GEMINI_ANSWER_SCHEMA,
+    GROQ_ANSWER_SCHEMA,
+    SYSTEM_INSTRUCTIONS,
+)
 from src.retrieval import RetrievalResult
 
 
@@ -121,9 +131,30 @@ class _FakeOpenAI:
         self.responses = responses
 
 
-class _FakeInteractions:
-    def __init__(self, output_text: str | None = None) -> None:
-        self.output_text = output_text
+class _FakeModels:
+    def __init__(self, text: str | None = None) -> None:
+        self.text = text
+        self.error: Exception | None = None
+        self.calls: list[dict[str, Any]] = []
+
+    def generate_content(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        if self.error:
+            raise self.error
+        return SimpleNamespace(text=self.text)
+
+
+class _FakeGemini:
+    def __init__(self, models: _FakeModels) -> None:
+        self.models = models
+
+
+class _FakeChatCompletions:
+    def __init__(
+        self, content: str | None = None, *, empty_choices: bool = False
+    ) -> None:
+        self.content = content
+        self.empty_choices = empty_choices
         self.error: Exception | None = None
         self.calls: list[dict[str, Any]] = []
 
@@ -131,12 +162,36 @@ class _FakeInteractions:
         self.calls.append(kwargs)
         if self.error:
             raise self.error
-        return SimpleNamespace(output_text=self.output_text)
+        if self.empty_choices:
+            return SimpleNamespace(choices=[])
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=self.content))]
+        )
 
 
-class _FakeGemini:
-    def __init__(self, interactions: _FakeInteractions) -> None:
-        self.interactions = interactions
+class _FakeGroq:
+    def __init__(self, completions: _FakeChatCompletions) -> None:
+        self.chat = SimpleNamespace(completions=completions)
+
+
+def _groq_settings(**overrides: Any) -> GenerationSettings:
+    values: dict[str, Any] = {
+        "_env_file": None,
+        "provider": "groq",
+        "groq_api_key": SecretStr("test-groq-key"),
+    }
+    values.update(overrides)
+    return GenerationSettings(**values)
+
+
+def _api_status_error(status_code: int, message: str) -> APIStatusError:
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    response = httpx.Response(
+        status_code, request=request, json={"error": {"message": message}}
+    )
+    return APIStatusError(
+        message, response=response, body={"error": {"message": message}}
+    )
 
 
 def _settings(**overrides: Any) -> GenerationSettings:
@@ -274,12 +329,19 @@ def test_missing_api_key_has_specific_error() -> None:
         OpenAIAnswerClient(GenerationSettings(api_key=SecretStr("")))
 
 
+def test_generation_timeout_is_positive_and_bounded() -> None:
+    with pytest.raises(ValidationError):
+        GenerationSettings(_env_file=None, timeout_seconds=0)
+    with pytest.raises(ValidationError):
+        GenerationSettings(_env_file=None, timeout_seconds=120.1)
+
+
 def test_gemini_requires_its_own_api_key() -> None:
     with pytest.raises(MissingAPIKeyError, match="GEMINI_API_KEY"):
         GeminiAnswerClient(_gemini_settings(gemini_api_key=SecretStr("")))
 
 
-def test_gemini_interactions_request_and_citations() -> None:
+def test_gemini_generate_content_request_and_citations() -> None:
     output = json.dumps(
         {
             "answer": "The source supports this claim.",
@@ -287,41 +349,64 @@ def test_gemini_interactions_request_and_citations() -> None:
             "supporting_chunk_ids": ["source-1"],
         }
     )
-    interactions = _FakeInteractions(output)
+    models = _FakeModels(output)
     settings = _gemini_settings(
         gemini_model="custom-gemini-model",
         temperature=0.2,
         max_output_tokens=333,
         timeout_seconds=12.0,
     )
-    client = GeminiAnswerClient(settings, client=_FakeGemini(interactions))
+    client = GeminiAnswerClient(settings, client=_FakeGemini(models))
 
     answer = client.generate(
         "question", '[{"chunk_id":"source-1","text":"evidence"}]', ("source-1",)
     )
 
-    request = interactions.calls[0]
+    request = models.calls[0]
+    config = request["config"]
     assert request["model"] == "custom-gemini-model"
-    assert request["system_instruction"] == SYSTEM_INSTRUCTIONS
-    assert json.loads(request["input"]) == {
+    assert json.loads(request["contents"]) == {
         "question": "question",
         "retrieved_sources": [{"chunk_id": "source-1", "text": "evidence"}],
     }
-    assert request["generation_config"] == {
-        "temperature": 0.2,
-        "max_output_tokens": 333,
-    }
-    assert request["response_format"]["mime_type"] == "application/json"
-    assert request["response_format"]["schema"] == GEMINI_ANSWER_SCHEMA
-    assert request["store"] is False
-    assert request["timeout"] == 12.0
+    assert config.system_instruction == SYSTEM_INSTRUCTIONS
+    assert config.temperature == 0.2
+    assert config.max_output_tokens == 333
+    assert config.response_mime_type == "application/json"
+    assert config.response_json_schema == GEMINI_ANSWER_SCHEMA
+    assert config.http_options.timeout == 12000
+    assert config.http_options.retry_options.attempts == 1
     assert answer.supporting_chunk_ids == ["source-1"]
 
 
+def test_gemini_client_disables_sdk_retries_and_closes_owned_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.generation import llm
+
+    fake_client = _FakeGemini(_FakeModels())
+    fake_client.close = Mock()
+    captured: dict[str, Any] = {}
+
+    def create_client(**kwargs: Any) -> _FakeGemini:
+        captured.update(kwargs)
+        return fake_client
+
+    monkeypatch.setattr(llm.genai, "Client", create_client)
+    answer_client = GeminiAnswerClient(_gemini_settings(timeout_seconds=15.0))
+
+    http_options = captured["http_options"]
+    assert http_options.timeout == 15000
+    assert http_options.retry_options.attempts == 1
+    assert captured["api_key"] == "test-key"
+    answer_client.close()
+    fake_client.close.assert_called_once_with()
+
+
 def test_gemini_timeout_and_api_failures_are_sanitized() -> None:
-    interactions = _FakeInteractions()
-    interactions.error = TimeoutError("private timeout details")
-    client = GeminiAnswerClient(_gemini_settings(), client=_FakeGemini(interactions))
+    models = _FakeModels()
+    models.error = TimeoutError("private timeout details")
+    client = GeminiAnswerClient(_gemini_settings(), client=_FakeGemini(models))
     with pytest.raises(
         LLMTimeoutError, match="Gemini answer request timed out"
     ) as error:
@@ -333,22 +418,51 @@ def test_gemini_timeout_and_api_failures_are_sanitized() -> None:
         (Exception,),
         {"__module__": "google.genai._interactions"},
     )
-    interactions.error = sdk_timeout_type("private SDK timeout details")
+    models.error = sdk_timeout_type("private SDK timeout details")
     with pytest.raises(
         LLMTimeoutError, match="Gemini answer request timed out"
     ) as sdk_error:
         client.generate("question", "[]", ())
     assert "private SDK timeout details" not in str(sdk_error.value)
 
-    interactions.error = RuntimeError("private api key material")
+    models.error = genai_errors.APIError(
+        504, {"error": {"message": "gateway timeout secret"}}
+    )
+    with pytest.raises(
+        LLMTimeoutError, match="Gemini answer request timed out"
+    ) as gateway_error:
+        client.generate("question", "[]", ())
+    assert "gateway timeout secret" not in str(gateway_error.value)
+
+    models.error = RuntimeError("private api key material")
     with pytest.raises(LLMAPIError, match="Gemini answer request failed") as error:
         client.generate("question", "[]", ())
     assert "private api key material" not in str(error.value)
 
 
+def test_gemini_authentication_failures_are_classified_without_echoing_details() -> (
+    None
+):
+    models = _FakeModels()
+    models.error = genai_errors.APIError(
+        403, {"error": {"message": "credential detail must not escape"}}
+    )
+    client = GeminiAnswerClient(_gemini_settings(), client=_FakeGemini(models))
+
+    with pytest.raises(
+        LLMAuthenticationError, match="Gemini authentication failed"
+    ) as error:
+        client.generate("question", "[]", ())
+
+    assert "credential detail" not in str(error.value)
+
+
 @pytest.mark.parametrize(
     "output",
     [
+        None,
+        "",
+        "   ",
         "not-json",
         json.dumps(
             {
@@ -359,10 +473,10 @@ def test_gemini_timeout_and_api_failures_are_sanitized() -> None:
         ),
     ],
 )
-def test_gemini_rejects_malformed_or_fabricated_responses(output: str) -> None:
+def test_gemini_rejects_malformed_or_fabricated_responses(output: str | None) -> None:
     client = GeminiAnswerClient(
         _gemini_settings(),
-        client=_FakeGemini(_FakeInteractions(output)),
+        client=_FakeGemini(_FakeModels(output)),
     )
     with pytest.raises(MalformedLLMResponseError):
         client.generate("question", "[]", ("allowed",))
@@ -388,7 +502,7 @@ def test_provider_environment_configuration(monkeypatch: pytest.MonkeyPatch) -> 
     assert settings.timeout_seconds == 17
     monkeypatch.setattr(
         "src.generation.llm.genai.Client",
-        lambda **_: _FakeGemini(_FakeInteractions()),
+        lambda **_: _FakeGemini(_FakeModels()),
     )
     assert isinstance(create_answer_client(settings), GeminiAnswerClient)
 
@@ -554,3 +668,171 @@ def test_openai_request_uses_configured_values_and_disables_storage() -> None:
     assert request["max_output_tokens"] == 333
     assert request["timeout"] == 12.0
     assert request["store"] is False
+
+
+def test_groq_requires_its_own_api_key() -> None:
+    with pytest.raises(MissingAPIKeyError, match="GROQ_API_KEY"):
+        GroqAnswerClient(_groq_settings(groq_api_key=SecretStr("")))
+
+
+def test_groq_request_and_citations() -> None:
+    output = json.dumps(
+        {
+            "answer": "The source supports this claim.",
+            "insufficient_context": False,
+            "supporting_chunk_ids": ["source-1"],
+        }
+    )
+    completions = _FakeChatCompletions(output)
+    settings = _groq_settings(
+        temperature=0.2,
+        max_output_tokens=333,
+        timeout_seconds=18.0,
+    )
+    client = GroqAnswerClient(settings, client=_FakeGroq(completions))
+
+    answer = client.generate(
+        "question", '[{"chunk_id":"source-1","text":"evidence"}]', ("source-1",)
+    )
+
+    request = completions.calls[0]
+    assert request["model"] == "openai/gpt-oss-120b"
+    assert request["messages"][0] == {"role": "system", "content": SYSTEM_INSTRUCTIONS}
+    assert json.loads(request["messages"][1]["content"]) == {
+        "question": "question",
+        "retrieved_sources": [{"chunk_id": "source-1", "text": "evidence"}],
+    }
+    assert request["temperature"] == 0.2
+    assert request["max_tokens"] == 333
+    assert request["timeout"] == 18.0
+    assert request["response_format"] == GROQ_ANSWER_SCHEMA
+    assert answer.supporting_chunk_ids == ["source-1"]
+
+
+def test_groq_client_configures_base_url_timeout_retries_and_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.generation import llm
+
+    fake_client = _FakeGroq(_FakeChatCompletions())
+    fake_client.close = Mock()
+    captured: dict[str, Any] = {}
+
+    def create_client(**kwargs: Any) -> _FakeGroq:
+        captured.update(kwargs)
+        return fake_client
+
+    monkeypatch.setattr(llm, "OpenAI", create_client)
+    answer_client = GroqAnswerClient(_groq_settings(timeout_seconds=22.0))
+
+    assert captured["api_key"] == "test-groq-key"
+    assert captured["base_url"] == "https://api.groq.com/openai/v1"
+    assert captured["timeout"] == 22.0
+    assert captured["max_retries"] == 0
+    answer_client.close()
+    fake_client.close.assert_called_once_with()
+
+
+def test_groq_timeout_auth_rate_limit_and_server_errors_are_sanitized() -> None:
+    completions = _FakeChatCompletions()
+    client = GroqAnswerClient(_groq_settings(), client=_FakeGroq(completions))
+
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    for timeout_exc in (
+        TimeoutError("secret timeout"),
+        httpx.ReadTimeout("secret read timeout", request=req),
+        APITimeoutError(request=req),
+        _api_status_error(504, "secret gateway detail"),
+    ):
+        completions.error = timeout_exc
+        with pytest.raises(
+            LLMTimeoutError, match="Groq answer request timed out"
+        ) as err:
+            client.generate("question", "[]", ())
+        assert "secret" not in str(err.value)
+
+    for auth_code in (401, 403):
+        completions.error = _api_status_error(auth_code, "secret auth detail")
+        with pytest.raises(
+            LLMAuthenticationError, match="Groq authentication failed"
+        ) as err:
+            client.generate("question", "[]", ())
+        assert "secret" not in str(err.value)
+
+    for api_code in (429, 500, 503):
+        completions.error = _api_status_error(api_code, "secret rate/server detail")
+        with pytest.raises(LLMAPIError, match="Groq answer request failed") as err:
+            client.generate("question", "[]", ())
+        assert "secret" not in str(err.value)
+
+    completions.error = RuntimeError("secret runtime key material")
+    with pytest.raises(LLMAPIError, match="Groq answer request failed") as err:
+        client.generate("question", "[]", ())
+    assert "secret runtime" not in str(err.value)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        None,
+        "",
+        "   ",
+        "not-json",
+        json.dumps(
+            {
+                "answer": "Unsupported citation.",
+                "insufficient_context": False,
+                "supporting_chunk_ids": ["not-allowed"],
+            }
+        ),
+    ],
+)
+def test_groq_rejects_empty_malformed_or_fabricated_responses(
+    output: str | None,
+) -> None:
+    client = GroqAnswerClient(
+        _groq_settings(),
+        client=_FakeGroq(_FakeChatCompletions(output)),
+    )
+    with pytest.raises(MalformedLLMResponseError):
+        client.generate("question", "[]", ("allowed",))
+
+
+def test_groq_rejects_empty_choices() -> None:
+    client = GroqAnswerClient(
+        _groq_settings(),
+        client=_FakeGroq(_FakeChatCompletions(empty_choices=True)),
+    )
+    with pytest.raises(MalformedLLMResponseError):
+        client.generate("question", "[]", ("allowed",))
+
+
+def test_groq_provider_selection_and_model_reporting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", " GrOq ")
+    monkeypatch.setenv("GROQ_API_KEY", "test-env-groq-key")
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-120b")
+
+    settings = GenerationSettings(_env_file=None)
+    assert settings.provider == "groq"
+    assert settings.active_model == "openai/gpt-oss-120b"
+    assert settings.active_api_key is not None
+    assert settings.active_api_key.get_secret_value() == "test-env-groq-key"
+    assert settings.credentials_configured
+
+    monkeypatch.setattr(
+        "src.generation.llm.OpenAI",
+        lambda **_: _FakeGroq(_FakeChatCompletions()),
+    )
+    assert isinstance(create_answer_client(settings), GroqAnswerClient)
+
+    generator, _, _ = _generator(
+        llm=_AnswerClient(),
+        provider="groq",
+        groq_model="openai/gpt-oss-120b",
+        groq_api_key=SecretStr("test-groq-key"),
+    )
+    response = generator.answer("What is supported?")
+    assert response.model.provider == "groq"
+    assert response.model.name == "openai/gpt-oss-120b"

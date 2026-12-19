@@ -13,6 +13,7 @@ from langgraph.graph import END, START, StateGraph
 from src.generation import (
     GenerationResponse,
     GenerationSettings,
+    LLMAuthenticationError,
     LLMError,
     LLMTimeoutError,
     RAGGenerator,
@@ -241,6 +242,13 @@ class ResearchWorkflow:
         )
         self.graph = self._build_graph()
 
+    def close(self) -> None:
+        """Release resources held by the RAG generator, if supported."""
+
+        close = getattr(self.rag_generator, "close", None)
+        if callable(close):
+            close()
+
     def _validate_configuration(self) -> None:
         if isinstance(self.top_k, bool) or not isinstance(self.top_k, int):
             raise TypeError("top_k must be an integer")
@@ -449,6 +457,18 @@ class ResearchWorkflow:
             return {
                 "error": _workflow_error(
                     "llm_timeout", "Answer generation timed out.", exc
+                ),
+                "completion_status": "failed",
+            }
+        except LLMAuthenticationError as exc:
+            logger.error(
+                "Answer generation authentication failed (%s)", type(exc).__name__
+            )
+            return {
+                "error": _workflow_error(
+                    "llm_authentication_failure",
+                    "Answer generation could not authenticate.",
+                    exc,
                 ),
                 "completion_status": "failed",
             }

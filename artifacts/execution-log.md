@@ -52,3 +52,47 @@
 - Committed the reviewed project as `5782318` (`Finalize ResearchMind RAG application`) and pushed `main` to the existing `origin` remote. The no-change push dry-run succeeded first, and the actual push fast-forwarded the dedicated ResearchMind repository.
 - Verified the public repository page is marked Public and renders the updated README, project files, and referenced screenshot images. The README loads the dashboard, ingestion, and API documentation images.
 - The six older screenshots in the root `screenshots/` folder remain preserved locally and excluded from this publication; the README references the curated `docs/screenshots/` images.
+
+## Gemini transport hardening — 2026-12-18
+
+- Inspection of installed `google-genai 2.34.0` found that although a provided `HttpRetryOptions` with attempts unset defaults to five attempts, the former client provided no retry options and the installed synchronous request path defaults to one attempt. This does not explain the historical 92.9-second total. API logs include no phase timings, so time in retrieval/model loading versus the Gemini request remains unknown.
+- Configured one HTTP attempt explicitly, disabled automatic continuation for the one-shot structured answer, bounded configured timeouts to 120 seconds, and added request-scoped SDK transport cleanup. Added safe classification of HTTP 401/403 authentication failures and mocked regression tests, including confirmation that retrieved passages remain in failed workflow state.
+- No Gemini/OpenAI calls, `.env` reads, PDF processing, ChromaDB changes, service restarts, commits, or pushes were made during this change. Live verification was withheld because a credential was visible in user-provided material; rotate it before using that credential again.
+
+## 2026-12-19 — Gemini endpoint fix, 503 diagnosis, and Groq integration
+
+### Gemini endpoint migration & investigation
+- Isolated `google-genai 2.34.0` comparison showed `client.interactions.create()` hung past 60 s on TLS read (`ssl.py:1105:read`), while DNS/TCP/TLS to `generativelanguage.googleapis.com:443` succeeded cleanly.
+- One isolated live probe of `client.models.generate_content(model="gemini-3.8-flash", ...)` returned HTTP 200 with valid structured JSON and allowlisted citations in `41657.4 ms`.
+- Migrated `GeminiAnswerClient` in `src/generation/llm.py` from `interactions.create()` to `models.generate_content()` with millisecond `HttpOptions` timeout, single-attempt retry control, `response.text` extraction, and safe `code`/`status` error logging.
+- Focused tests after migration: 76 passed (generation, agents, API); Ruff lint/format passed.
+- Two subsequent single-shot `POST /query` checks against `v1beta/models/gemini-3.8-flash:generateContent` returned upstream `HTTP 503 Service Unavailable` (`ServerError, code=503, status=UNAVAILABLE`) in `3.29 s` and `1.46 s`—confirming an upstream capacity issue rather than an authentication, schema, or local configuration bug. Historical failure details preserved above.
+
+### Groq provider integration
+- Added `GroqAnswerClient` in `src/generation/llm.py` using the already-installed `openai==3.70.0` SDK against `https://api.groq.com/openai/v1` (zero new dependencies).
+- Added `GROQ_API_KEY`, `GROQ_MODEL` (default `openai/gpt-oss-120b`), `GROQ_BASE_URL`, and `LLM_PROVIDER=groq` support in `src/generation/config.py`, `src/generation/__init__.py`, and `.env.example`. Gemini and OpenAI remain available without silent fallback.
+- Preserved system instructions, JSON schema output, `GroundedAnswerPayload` validation, supporting chunk-ID allowlist, single-attempt behavior (`max_retries=0`), timeout handling, request-scoped `close()`, and sanitized error classification.
+- Full test suite after Groq integration: **194 passed in 23.00s**; Ruff lint/format and `pip check` passed.
+
+### Live end-to-end Groq RAG verification (API)
+- Restarted FastAPI with `LLM_PROVIDER=groq`, `GROQ_MODEL=openai/gpt-oss-120b`, and `GROQ_API_KEY` configured (boolean confirmed only; value never printed).
+- Preflight passed: `/health`, `/ready`, `/documents` (6 records, 384 dim), and Streamlit `/_stcore/health` returned HTTP 200.
+- Submitted one question via `POST /query`: `"What does the fictional coastal research team examine in the synthetic test material?"`
+- Result: **HTTP 200 OK**, `completion_status="completed"`, request ID `8e9a0f57b39e451391e0b147b23b7ac4`.
+- Retrieval returned 5 matches (`6717/16000` chars). Groq generation latency: **`~1.20 s`**; total API duration: **`14516.18 ms`** (cold embedding load included).
+- Verified 3/3 allowlisted citations across `ResearchMind_Synthetic_Test_Material_7cde8f05a7cb.pdf` (pages 1–2) and `ResearchMind_Autonomous_E2E_20261218.pdf` (page 2).
+
+### Live Streamlit dashboard verification & screenshots
+- Initial launch via `streamlit.exe run` raised `ModuleNotFoundError: No module named 'app'`; restarted using `.\.venv\Scripts\python.exe -m streamlit run app\streamlit_app.py` (matching README) and verified clean load with zero errors.
+- Submitted one question through the Streamlit UI: `"In the synthetic protocol, which three indicators did the observer record using a fixed checklist?"`
+- Result: **HTTP 200 OK**, request ID `62e77e49d1cc4a999aaf4933558bd52c`, retrieval 5 matches (`6719/16000` chars), Groq call **`~1.35 s`** (`22115.13 ms` total including cold embedding load).
+- UI rendered answer: `"The observer recorded canopy cover, surface moisture, and visible litter."`
+- UI rendered 2 citations with filename, page number, chunk ID prefix, and passage text (`ResearchMind_Autonomous_E2E_20261218.pdf · page 2` / `2dae9e4eddc0`, `ResearchMind_Synthetic_Test_Material_7cde8f05a7cb.pdf · page 2` / `9ede209f65f2`).
+- Captured 6 genuine screenshots under `docs/screenshots/`:
+  - `01-dashboard-overview.png`
+  - `02-document-ingestion.png`
+  - `03-rag-query-success.png`
+  - `04-retrieval-results.png`
+  - `05-api-documentation.png`
+  - `06-api-health.png`
+- Prior `docs/screenshots/*-20261218.jpg` and root `screenshots/` captures remain preserved.

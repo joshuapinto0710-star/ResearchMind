@@ -127,6 +127,13 @@ class RAGGenerator:
             else context_builder
         )
 
+    def close(self) -> None:
+        """Release resources held by the answer client, if supported."""
+
+        close = getattr(self.llm_client, "close", None)
+        if callable(close):
+            close()
+
     def _retrieval_metadata(
         self,
         retrieved_count: int,

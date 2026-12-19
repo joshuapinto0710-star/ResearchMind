@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from functools import lru_cache
 from typing import Annotated
 
@@ -38,11 +39,15 @@ def get_pipeline_resources(
 def get_research_workflow(
     settings: Annotated[Settings, Depends(get_settings)],
     resources: Annotated[PipelineResources, Depends(get_pipeline_resources)],
-) -> ResearchWorkflow:
-    """Build the existing workflow on the configured shared pipeline resources."""
+) -> Iterator[ResearchWorkflow]:
+    """Yield a request-scoped workflow and release its LLM transport afterwards."""
 
     retriever = SemanticRetriever(
         embedder=resources.embedder,
         vector_store=resources.vector_store,
     )
-    return ResearchWorkflow(settings=settings, retriever=retriever)
+    workflow = ResearchWorkflow(settings=settings, retriever=retriever)
+    try:
+        yield workflow
+    finally:
+        workflow.close()
