@@ -141,7 +141,7 @@ not place API keys in source files or commit history.
 | `OPENAI_API_KEY` | unset | Optional OpenAI API key |
 | `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model |
 | `LLM_TEMPERATURE` | `0.0` | Generation temperature |
-| `LLM_MAX_OUTPUT_TOKENS` | `1000` | Maximum output tokens |
+| `LLM_MAX_OUTPUT_TOKENS` | `8192` | Maximum output tokens |
 | `LLM_TIMEOUT_SECONDS` | `30` | Request timeout in seconds (1–120) |
 | `RAG_TOP_K` | `5` | Number of chunks retrieved per query |
 | `RAG_CONTEXT_CHAR_BUDGET` | `16000` | Maximum character budget for retrieved context |

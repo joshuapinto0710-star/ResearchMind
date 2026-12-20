@@ -15,6 +15,7 @@ from src.chunking import chunk_documents
 from src.embeddings import SentenceTransformerEmbedder
 from src.generation import GenerationSettings
 from src.ingestion import ingest_pdfs
+from src.paths import resolve_project_path
 from src.vector_store import ChromaVectorStore, DuplicateVectorIDError
 
 logger = logging.getLogger(__name__)
@@ -83,7 +84,7 @@ def process_pdf_upload(
         raise UploadValidationError("The file is not a readable PDF.") from exc
 
     digest = hashlib.sha256(content).hexdigest()
-    root = Path(document_directory)
+    root = resolve_project_path(document_directory)
     destination_directory = root / digest
     destination_directory.mkdir(parents=True, exist_ok=True)
     destination = destination_directory / safe_name

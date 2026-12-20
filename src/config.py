@@ -62,6 +62,13 @@ class Settings(GenerationSettings):
 
         return resolve_project_path(value)
 
+    @field_validator("document_storage_directory", mode="before")
+    @classmethod
+    def resolve_document_storage_directory(cls, value: str | Path) -> Path:
+        """Anchor relative document paths to the ResearchMind project root."""
+
+        return resolve_project_path(value)
+
     @field_validator("allowed_file_types")
     @classmethod
     def validate_file_types(cls, value: str) -> str:

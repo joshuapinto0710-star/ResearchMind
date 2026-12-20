@@ -54,8 +54,8 @@ def _chunk_id(
 def chunk_documents(
     documents: Iterable[IngestedDocument],
     *,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 150,
+    chunk_size: int = 400,
+    chunk_overlap: int = 60,
 ) -> tuple[DocumentChunk, ...]:
     """Split ingested PDF pages into traceable, overlapping character chunks.
 

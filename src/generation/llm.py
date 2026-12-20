@@ -474,7 +474,7 @@ class GroqAnswerClient:
                     {"role": "user", "content": user_input},
                 ],
                 temperature=self.settings.temperature,
-                max_tokens=self.settings.max_output_tokens,
+                max_completion_tokens=self.settings.max_output_tokens,
                 timeout=self.settings.timeout_seconds,
                 response_format=GROQ_ANSWER_SCHEMA,
             )
@@ -521,7 +521,15 @@ class GroqAnswerClient:
         choices = getattr(response, "choices", None)
         output_text: Any = None
         if isinstance(choices, Sequence) and choices:
-            message = getattr(choices[0], "message", None)
+            choice = choices[0]
+            finish_reason = getattr(choice, "finish_reason", None)
+
+            if finish_reason == "length":
+                raise MalformedLLMResponseError(
+                    "Groq response was truncated because it reached the output-token limit"
+                )
+
+            message = getattr(choice, "message", None)
             output_text = getattr(message, "content", None)
         return _validate_answer_text(
             output_text, allowed_chunk_ids, provider_name="Groq"

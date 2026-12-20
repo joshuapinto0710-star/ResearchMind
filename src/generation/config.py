@@ -49,7 +49,7 @@ class GenerationSettings(BaseSettings):
         validation_alias=AliasChoices("LLM_TEMPERATURE", "OPENAI_TEMPERATURE"),
     )
     max_output_tokens: int = Field(
-        default=1000,
+        default=8192,
         gt=0,
         validation_alias=AliasChoices(
             "LLM_MAX_OUTPUT_TOKENS", "OPENAI_MAX_OUTPUT_TOKENS"

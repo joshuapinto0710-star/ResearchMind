@@ -211,7 +211,7 @@ def test_supports_a_stricter_configured_token_limit() -> None:
     assert not model.calls
 
 
-def test_chunker_default_can_produce_text_over_model_limit() -> None:
+def test_chunker_default_keeps_chunks_within_model_limit() -> None:
     from src.chunking import chunk_documents
 
     document = IngestedDocument(
@@ -224,11 +224,10 @@ def test_chunker_default_can_produce_text_over_model_limit() -> None:
     model = FakeSentenceModel(dimensions=2)
     embedder = SentenceTransformerEmbedder(model_loader=lambda _: model)
 
-    assert len(chunks) == 1
-    assert len(chunks[0].text) < 1000
-    with pytest.raises(InputTooLongError):
-        embedder.embed_chunks(chunks)
-    assert not model.calls
+    assert len(chunks) == 2
+
+    embedded_chunks = embedder.embed_chunks(chunks)
+    assert len(embedded_chunks) == 2
 
 
 def test_rejects_vector_dimension_change_between_batches() -> None:

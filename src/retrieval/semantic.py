@@ -22,6 +22,9 @@ from src.vector_store import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_TOP_K = 5
+CANDIDATE_POOL_MULTIPLIER = 4
+SOURCE_DIVERSITY_SCORE_GAP = 0.10
+COMPARISON_SOURCE_DIVERSITY_SCORE_GAP = 0.20
 
 
 class RetrievalError(RuntimeError):
@@ -74,7 +77,10 @@ def _validate_threshold(score_threshold: float | None) -> None:
         raise ValueError("score_threshold must be between -1.0 and 1.0")
 
 
-def _text_metadata_value(metadata: Mapping[str, MetadataValue], key: str) -> str | None:
+def _text_metadata_value(
+    metadata: Mapping[str, MetadataValue],
+    key: str,
+) -> str | None:
     value = metadata.get(key)
     return value if isinstance(value, str) else None
 
@@ -82,6 +88,7 @@ def _text_metadata_value(metadata: Mapping[str, MetadataValue], key: str) -> str
 def _result_from_hit(hit: VectorSearchHit) -> RetrievalResult:
     metadata = dict(hit.metadata)
     page_number = metadata.get("page_number")
+
     return RetrievalResult(
         chunk_id=hit.chunk_id,
         text=hit.text,
@@ -99,6 +106,79 @@ def _result_from_hit(hit: VectorSearchHit) -> RetrievalResult:
         similarity_score=1.0 - hit.distance,
         distance=hit.distance,
     )
+
+
+def _is_comparison_query(query: str) -> bool:
+    """Identify queries that explicitly request cross-source comparison."""
+
+    comparison_terms = (
+        "compare",
+        "comparison",
+        "contrast",
+        "difference",
+        "differences",
+        "similarity",
+        "similarities",
+        "versus",
+        " vs ",
+    )
+
+    normalized_query = f" {query.casefold()} "
+
+    return any(term in normalized_query for term in comparison_terms)
+
+
+def _select_source_diverse_results(
+    results: Sequence[RetrievalResult],
+    *,
+    top_k: int,
+    score_gap: float = SOURCE_DIVERSITY_SCORE_GAP,
+) -> tuple[RetrievalResult, ...]:
+    """Select relevant results while encouraging competitive source diversity."""
+
+    if len(results) <= top_k:
+        return tuple(results)
+
+    best_score = results[0].similarity_score
+    best_per_source: dict[str, RetrievalResult] = {}
+
+    for result in results:
+        source = result.source_path or result.source_filename
+
+        if source is None:
+            continue
+
+        if best_score - result.similarity_score > score_gap:
+            break
+
+        best_per_source.setdefault(source, result)
+
+    selected: list[RetrievalResult] = []
+    selected_ids: set[str] = set()
+
+    # Include the strongest competitive result from each known source.
+    for result in results:
+        source = result.source_path or result.source_filename
+
+        if source is not None and best_per_source.get(source) is result:
+            selected.append(result)
+            selected_ids.add(result.chunk_id)
+
+            if len(selected) == top_k:
+                return tuple(selected)
+
+    # Fill remaining slots using the original relevance ranking.
+    for result in results:
+        if result.chunk_id in selected_ids:
+            continue
+
+        selected.append(result)
+        selected_ids.add(result.chunk_id)
+
+        if len(selected) == top_k:
+            break
+
+    return tuple(selected)
 
 
 class SemanticRetriever:
@@ -130,7 +210,10 @@ class SemanticRetriever:
         top_k: int = DEFAULT_TOP_K,
         score_threshold: float | None = None,
     ) -> tuple[RetrievalResult, ...]:
-        """Return the highest scoring chunks for a non-empty natural-language query.
+        """Return relevant results with adaptive source diversity.
+
+        Comparison queries allow a wider similarity gap between sources.
+        Ordinary queries retain stricter relevance-based source selection.
 
         ``score_threshold`` is an inclusive cosine similarity threshold in the
         range [-1, 1]. ChromaDB's cosine distance is converted using 1 - distance.
@@ -140,17 +223,22 @@ class SemanticRetriever:
             raise TypeError("query must be a string")
         if not query.strip():
             raise ValueError("query must not be empty or whitespace-only")
+
         _validate_top_k(top_k)
         _validate_threshold(score_threshold)
 
         try:
-            if self.vector_store.count() == 0:
+            collection_count = self.vector_store.count()
+
+            if collection_count == 0:
                 return ()
+
         except VectorStoreError as exc:
             logger.exception("Could not inspect vector collection before query")
             raise SemanticSearchError(
                 f"Could not inspect vector collection: {exc}"
             ) from exc
+
         except Exception as exc:
             logger.exception("Unexpected failure inspecting vector collection")
             raise SemanticSearchError(
@@ -159,35 +247,64 @@ class SemanticRetriever:
 
         try:
             query_embedding = self.embedder.embed_text(query)
+
         except EmbeddingError as exc:
             logger.exception("Could not embed retrieval query")
             raise QueryEmbeddingError(f"Could not embed query: {exc}") from exc
+
         except Exception as exc:
             logger.exception("Unexpected query embedding failure")
             raise QueryEmbeddingError(f"Could not embed query: {exc}") from exc
 
+        candidate_k = min(
+            collection_count,
+            top_k * CANDIDATE_POOL_MULTIPLIER,
+        )
+
         try:
             hits = self.vector_store.query_by_embedding(
                 query_embedding,
-                n_results=top_k,
+                n_results=candidate_k,
             )
+
         except VectorStoreError as exc:
             logger.exception("ChromaDB semantic search failed")
             raise SemanticSearchError(f"Semantic search failed: {exc}") from exc
+
         except Exception as exc:
             logger.exception("Unexpected ChromaDB retrieval failure")
             raise SemanticSearchError(f"Semantic search failed: {exc}") from exc
 
         results = tuple(_result_from_hit(hit) for hit in hits)
+
+        # Apply the similarity threshold before source-diverse selection.
         if score_threshold is not None:
             results = tuple(
                 result
                 for result in results
                 if result.similarity_score >= score_threshold
             )
-        logger.info(
-            "Retrieved %d semantic matches for query (top_k=%d)",
-            len(results),
-            top_k,
+
+        score_gap = (
+            COMPARISON_SOURCE_DIVERSITY_SCORE_GAP
+            if _is_comparison_query(query)
+            else SOURCE_DIVERSITY_SCORE_GAP
         )
-        return results
+
+        selected_results = _select_source_diverse_results(
+            results,
+            top_k=top_k,
+            score_gap=score_gap,
+        )
+
+        logger.info(
+            "Retrieved %d candidates and selected %d results "
+            "for query (top_k=%d, candidate_k=%d, score_gap=%.2f)",
+            len(results),
+            len(selected_results),
+            top_k,
+            candidate_k,
+            score_gap,
+        )
+
+        return selected_results

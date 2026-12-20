@@ -151,10 +151,15 @@ class _FakeGemini:
 
 class _FakeChatCompletions:
     def __init__(
-        self, content: str | None = None, *, empty_choices: bool = False
+        self,
+        content: str | None = None,
+        *,
+        empty_choices: bool = False,
+        finish_reason: str = "stop",
     ) -> None:
         self.content = content
         self.empty_choices = empty_choices
+        self.finish_reason = finish_reason
         self.error: Exception | None = None
         self.calls: list[dict[str, Any]] = []
 
@@ -164,8 +169,14 @@ class _FakeChatCompletions:
             raise self.error
         if self.empty_choices:
             return SimpleNamespace(choices=[])
+
         return SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=self.content))]
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=self.content),
+                    finish_reason=self.finish_reason,
+                )
+            ]
         )
 
 
@@ -703,7 +714,7 @@ def test_groq_request_and_citations() -> None:
         "retrieved_sources": [{"chunk_id": "source-1", "text": "evidence"}],
     }
     assert request["temperature"] == 0.2
-    assert request["max_tokens"] == 333
+    assert request["max_completion_tokens"] == 333
     assert request["timeout"] == 18.0
     assert request["response_format"] == GROQ_ANSWER_SCHEMA
     assert answer.supporting_chunk_ids == ["source-1"]
@@ -799,6 +810,24 @@ def test_groq_rejects_empty_malformed_or_fabricated_responses(
 
 
 def test_groq_rejects_empty_choices() -> None:
+    completions = _FakeChatCompletions(
+        content='{"answer":',
+        finish_reason="length",
+    )
+    client = GroqAnswerClient(
+        _groq_settings(),
+        client=_FakeGroq(completions),
+    )
+
+    with pytest.raises(
+        MalformedLLMResponseError,
+        match="truncated because it reached the output-token limit",
+    ):
+        client.generate(
+            "question",
+            '[{"chunk_id":"source-1","text":"evidence"}]',
+            ("source-1",),
+        )
     client = GroqAnswerClient(
         _groq_settings(),
         client=_FakeGroq(_FakeChatCompletions(empty_choices=True)),

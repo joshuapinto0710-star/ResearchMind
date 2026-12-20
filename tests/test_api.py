@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -16,7 +17,7 @@ from pydantic import SecretStr, ValidationError
 from api.dependencies import get_pipeline_resources, get_research_workflow
 from api.logging_config import JsonLogFormatter
 from api.main import create_app
-from app.services import PipelineResources
+from app.services import PipelineResources, process_pdf_upload
 from src.config import Settings, get_settings
 from src.generation import SourceReference
 from src.retrieval import RetrievalResult
@@ -357,6 +358,98 @@ def test_relative_chroma_setting_is_anchored_to_project_root(
 
     assert settings.chroma_persist_directory == (tmp_path / "project/data/vectors")
     assert settings.chroma_persist_directory.is_absolute()
+
+
+def test_relative_document_setting_is_anchored_to_project_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from src import paths
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.setattr(paths, "PROJECT_ROOT", tmp_path / "project")
+    monkeypatch.chdir(elsewhere)
+
+    settings = Settings(_env_file=None, document_storage_directory="data/documents")
+
+    assert settings.document_storage_directory == (tmp_path / "project/data/documents")
+    assert settings.document_storage_directory.is_absolute()
+
+
+def test_absolute_document_setting_is_preserved(tmp_path: Path) -> None:
+    absolute_documents = tmp_path / "documents"
+
+    settings = Settings(
+        _env_file=None,
+        document_storage_directory=absolute_documents,
+    )
+
+    assert settings.document_storage_directory == absolute_documents.resolve()
+
+
+def test_default_document_setting_remains_project_documents_directory() -> None:
+    from src.paths import PROJECT_ROOT
+
+    settings = Settings(_env_file=None)
+
+    assert settings.document_storage_directory == PROJECT_ROOT / "data" / "documents"
+
+
+def test_upload_writes_relative_storage_under_project_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app import services
+    from src import paths
+
+    project_root = tmp_path / "project"
+    caller_directory = tmp_path / "caller"
+    caller_directory.mkdir()
+    monkeypatch.setattr(paths, "PROJECT_ROOT", project_root)
+    monkeypatch.chdir(caller_directory)
+    monkeypatch.setattr(services, "chunk_documents", lambda documents: (Mock(),))
+
+    content = _pdf_bytes()
+    embedder = Mock()
+    embedded_chunks = (Mock(),)
+    embedder.embed_chunks.return_value = embedded_chunks
+    vector_store = Mock()
+    digest = hashlib.sha256(content).hexdigest()
+
+    result = process_pdf_upload(
+        "paper.pdf",
+        content,
+        document_directory=Path("data/documents"),
+        embedder=embedder,
+        vector_store=vector_store,
+    )
+
+    expected_file = project_root / "data" / "documents" / digest / "paper.pdf"
+    assert result.status == "success"
+    assert expected_file.is_file()
+    assert expected_file.parent == project_root / "data" / "documents" / digest
+    assert vector_store.add_records.call_args.args[0] == embedded_chunks
+
+
+def test_upload_preserves_absolute_storage_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app import services
+
+    absolute_directory = tmp_path / "absolute-documents"
+    monkeypatch.setattr(services, "chunk_documents", lambda documents: (Mock(),))
+    content = _pdf_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+
+    result = process_pdf_upload(
+        "paper.pdf",
+        content,
+        document_directory=absolute_directory,
+        embedder=Mock(embed_chunks=Mock(return_value=(Mock(),))),
+        vector_store=Mock(),
+    )
+
+    assert result.status == "success"
+    assert (absolute_directory / digest / "paper.pdf").is_file()
 
 
 def test_api_entrypoint_uses_configured_bind_address(
